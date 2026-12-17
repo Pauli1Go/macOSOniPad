@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Dynamic, build-agnostic in-place patcher for macOS 27.3 (26Cxx) dyld_shared_cache subcaches.
+
+Resolves every target function and instruction VA dynamically from the target DSC
+(no hardcoded build VAs!), verifies exact ARM64 pre-images, patches in-place,
+recomputes SHA-256 page hashes inside each modified subcache's CS_CodeDirectory,
+and writes the updated 20-byte cdhashes for TrustCache v2 merging:
+
+  1. libsystem_platform.dylib (subcache .01):
+       Replace _OSAtomicFifoEnqueue & _OSAtomicFifoDequeue with self-contained per-queue
+       ldaxr/stlxr spinlocks (68 B / 72 B) so iPadOS commpage_pfz_base == 0 never aborts.
+  2. IOSurface.framework (subcache .01):
+       Shift 12 IOSurfaceRootUserClient selectors (26Cxx -> 24Cxx) and neutralize 3 macOS-only
+       GPU-policy/origin calls (#43, #44, #46).
+  3. IOGPU.framework (subcache .05):
+       - _IOGPUDeviceCreateWithOptions: mov w8, #5 -> mov w8, #1 (clear bit 4)
+       - _IOGPUDeviceGetSurfaceInfo: zero 16-byte out struct & return 0 (macOS-only sel 3)
+       - All 47 IOGPUDeviceUserClient selectors (26Cxx -> 24Cxx)
+  4. IOAccelerator.framework (subcache .05):
+       - All 12 IOAccelDeviceUserClient / IOAccelSharedUserClient selectors (26Cxx -> 24Cxx)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def enc_movz_w(rd: int, imm16: int) -> int:
+    return 0x52800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+# Verified 4-thread unit-tested ARM64 machine code for OSAtomicFifoEnqueue (68 B) & Dequeue (72 B)
+FIFO_ENQUEUE_WORDS = [
+    0xB4000200,  # cbz   x0, +0x40 (ret)
+    0xB40001E1,  # cbz   x1, +0x3c (ret)
+    0xF822683F,  # str   xzr, [x1, x2]
+    0x91004003,  # add   x3, x0, #0x10
+    0x52800024,  # mov   w4, #1
+    0x885FFC65,  # 1: ldaxr w5, [x3]
+    0x35FFFFE5,  # cbnz  w5, 1b
+    0x8805FC64,  # stlxr w5, w4, [x3]
+    0x35FFFFA5,  # cbnz  w5, 1b
+    0xF9400405,  # ldr   x5, [x0, #8]
+    0xB4000065,  # cbz   x5, 2f
+    0xF82268A1,  # str   x1, [x5, x2]
+    0x14000002,  # b     3f
+    0xF9000001,  # 2: str x1, [x0]
+    0xF9000401,  # 3: str x1, [x0, #8]
+    0x889FFC7F,  # stlr  wzr, [x3]
+    0xD65F03C0,  # 4: ret
+]
+
+FIFO_DEQUEUE_WORDS = [
+    0xB4000200,  # cbz   x0, 3f
+    0x91004003,  # add   x3, x0, #0x10
+    0x52800024,  # mov   w4, #1
+    0x885FFC65,  # 1: ldaxr w5, [x3]
+    0x35FFFFE5,  # cbnz  w5, 1b
+    0x8805FC64,  # stlxr w5, w4, [x3]
+    0x35FFFFA5,  # cbnz  w5, 1b
+    0xF9400002,  # ldr   x2, [x0]
+    0xB40000A2,  # cbz   x2, 2f
+    0xF8616845,  # ldr   x5, [x2, x1]
+    0xF9000005,  # str   x5, [x0]
+    0xB5000045,  # cbnz  x5, 2f
+    0xF900041F,  # str   xzr, [x0, #8]
+    0x889FFC7F,  # 2: stlr wzr, [x3]
+    0xAA0203E0,  # mov   x0, x2
+    0xD65F03C0,  # ret
+    0xD2800000,  # 3: mov x0, #0
+    0xD65F03C0,  # ret
+]
+
+# Dynamic per-function selector maps: (function_name, mac_sel, ipad_sel)
+IOSURFACE_SELECTORS: list[tuple[str, int, int]] = [
+    ("_IOSurfaceClientInitDetachModeCode", 0x2D, 0x2B),
+    ("_IOSurfaceClientSetDetachModeCode", 0x2D, 0x2B),
+    ("_IOSurfaceClientSetOwnershipIdentity", 0x2F, 0x2C),
+    ("-[IOSurfaceMemoryPool initWithProperties:]", 0x31, 0x2E),
+    ("-[IOSurfaceMemoryPool ensureMemory:]", 0x32, 0x2F),
+    ("-[IOSurfaceMemoryPool flush:]", 0x33, 0x30),
+    ("-[IOSurfaceMemoryPool copyDebugInfo]", 0x34, 0x31),
+    ("_IOSurfaceClientSetDataProperty", 0x35, 0x32),
+    ("_IOSurfaceClientGetDataProperty", 0x36, 0x33),
+    ("_IOSurfaceClientClearDataProperties", 0x37, 0x34),
+    ("_IOSurfaceClientSetCoreVideoBridgedKeys", 0x39, 0x36),
+    ("_IOSurfaceClientQueryTransactionList", 0x3D, 0x3A),
+]
+
+IOSURFACE_MACONLY_BLS: list[tuple[str, int, int]] = [
+    # (func, mac_sel_loaded_before_bl, replacement_insn)
+    ("____ioSurfaceConnectInternal_block_invoke", 0x2C, 0x52800020),  # sel #44 -> mov w0, #1
+    ("____ioSurfaceConnectInternal_block_invoke", 0x2B, 0x52800000),  # sel #43 -> mov w0, #0
+    ("_IOSurfaceClientSetImageOriginAndExtents", 0x2E, 0x52800020),   # sel #46 -> mov w0, #1
+]
+
+IOGPU_SELECTORS: list[tuple[str, int, int]] = [
+    ("_IOGPUDeviceGetCurrentTraceFilter", 0x04, 0x03),
+    ("_IOGPUDeviceCreateWithOptions", 0x05, 0x04),
+    ("_IOGPUDeviceGetNextGlobalTraceID", 0x06, 0x05),
+    ("_IOGPUCommandQueueCreate", 0x07, 0x06),
+    ("_ioGPUCommandQueueFinalize", 0x08, 0x07),
+    ("_IOGPUResourceCreate", 0x09, 0x08),
+    ("_IOGPUDeviceCreateDeviceShmem", 0x0E, 0x0C),
+    ("_IOGPUDeviceDestroyDeviceShmem", 0x0F, 0x0D),
+    ("_IOGPUNotificationQueueCreate", 0x10, 0x0E),
+    ("_ioGPUNotificationQueueFinalize", 0x11, 0x0F),
+    ("-[IOGPUMTLFence initWithDevice:]", 0x15, 0x11),
+    ("-[IOGPUMTLFence dealloc]", 0x16, 0x12),
+    ("-[IOGPUMTLEvent initWithDeviceRef:options:]", 0x17, 0x13),
+    ("-[IOGPUMTLEvent dealloc]", 0x18, 0x14),
+    ("_IOGPUDeviceGetMemoryData", 0x19, 0x15),
+    ("_IOGPUDeviceGetAllocatedSize", 0x1B, 0x17),
+    ("_IOGPUCommandQueueCreate", 0x1C, 0x18),
+    ("_IOGPUCommandQueueSubmitCommandBuffers", 0x1D, 0x19),
+    ("_IOGPUCommandQueueSetPriorityAndBackground", 0x1E, 0x1A),
+    ("_IOGPUCommandQueueSetQualityOfService", 0x1F, 0x1B),
+    ("-[IOGPUMTLLateEvalEvent initWithDevice:]", 0x20, 0x1C),
+    ("-[IOGPUMTLLateEvalEvent dealloc]", 0x21, 0x1D),
+    ("-[IOGPUMTLLateEvalEvent setSignaledValue:]", 0x22, 0x1E),
+    ("-[IOGPUMTLLateEvalEvent signaledValue]", 0x23, 0x1F),
+    ("_IOGPUDeviceSetAppGPURole", 0x25, 0x21),
+    ("_IOGPUDeviceGetAppGPURole", 0x26, 0x22),
+    ("_IOGPUResourceSetOwnerIdentity", 0x27, 0x23),
+    ("_IOGPUResourceCreateIOSurface", 0x28, 0x24),
+    ("_IOGPUResourceDetachBacking", 0x29, 0x25),
+    ("_IOGPUResourceReplaceBackingWithBytes", 0x2A, 0x26),
+    ("_IOGPUResourceReplaceBackingWithRanges", 0x2B, 0x27),
+    ("_IOGPUDeviceCreateVNIODesc", 0x2C, 0x28),
+    ("_IOGPUDeviceDestroyVNIODesc", 0x2D, 0x29),
+    ("_IOGPUIOCommandQueueCreate", 0x2E, 0x2A),
+    ("_ioGPUIOCommandQueueFinalize", 0x2F, 0x2B),
+    ("_IOGPUIOCommandQueueCreate", 0x30, 0x2C),
+    ("_IOGPUIOCommandQueueSubmitIOCommands", 0x31, 0x2D),
+    ("_IOGPUIOCommandQueueCreateIOCommandBuffer", 0x32, 0x2E),
+    ("_IOGPUIOCommandQueueDestroyIOCommandBuffer", 0x33, 0x2F),
+    ("_IOGPUIOCommandQueueTryCancelIOCommandBuffer", 0x34, 0x30),
+    ("_IOGPUIOCommandQueuePerformIO", 0x35, 0x31),
+    ("_IOGPUIOCommandQueueIOCommandBufferComplete", 0x36, 0x32),
+    ("_IOGPUIOCommandQueueIOCommandBufferBarrierComplete", 0x37, 0x33),
+    ("_IOGPUResourceGroupUpdateResources", 0x38, 0x34),
+    ("_IOGPUResourceGroupUpdateResources", 0x39, 0x35),
+    ("_IOGPUDeviceCreateDeviceAssertion", 0x3A, 0x36),
+    ("_IOGPUDevicePerformMapping", 0x3B, 0x37),
+]
+
+IOACCEL_SELECTORS: list[tuple[str, int, int]] = [
+    ("_IOAccelDeviceGetCurrentTraceFilter", 0x06, 0x04),
+    ("_IOAccelDeviceGetNextGlobalTraceID", 0x08, 0x06),
+    ("_IOAccelDeviceCreateWithAPIProperty", 0x09, 0x07),
+    ("_IOAccelDeviceCreateWithAPIProperty", 0x07, 0x05),
+    ("_IOAccelSharedCreate", 0x09, 0x07),
+    ("_IOAccelSharedCreateDeviceShmem", 0x07, 0x05),
+    ("_IOAccelSharedDestroyDeviceShmem", 0x08, 0x06),
+    ("_IOAccelSharedAllocateFenceMemory", 0x0C, 0x08),
+    ("-[IOAccelMTLEvent initWithShared:options:]", 0x0D, 0x09),
+    ("-[IOAccelMTLEvent dealloc]", 0x0E, 0x0A),
+    ("_IOAccelSharedGetMemoryData", 0x0F, 0x0B),
+    ("_IOAccelSharedGetAllocatedSize", 0x13, 0x0D),
+]
+
+
+def _parse_subcache_mappings(path: Path) -> tuple[list[tuple[int, int, int]], int, int]:
+    with open(path, "rb") as f:
+        hdr = f.read(0x200)
+        if not hdr.startswith(b"dyld_v1"):
+            raise ValueError(f"{path} is not a dyld shared cache")
+        mo, mc = struct.unpack_from("<II", hdr, 0x10)
+        cs_off, cs_sz = struct.unpack_from("<QQ", hdr, 0x28)
+        f.seek(mo)
+        maps = []
+        for _ in range(mc):
+            addr, size, foff, _maxp, _initp = struct.unpack("<QQQII", f.read(32))
+            maps.append((addr, addr + size, foff))
+    return maps, cs_off, cs_sz
+
+
+def _index_subcaches(dsc_dir: Path) -> list[tuple[Path, list[tuple[int, int, int]], int, int]]:
+    out = []
+    for p in sorted(dsc_dir.glob("dyld_shared_cache_arm64e*")):
+        bn = p.name
+        if bn.startswith("._") or bn.endswith((".a2s", ".symbols", ".map", ".txt", ".atlas")):
+            continue
+        if not p.is_file():
+            continue
+        with open(p, "rb") as f:
+            if not f.read(7).startswith(b"dyld_v1"):
+                continue
+        maps, cs_off, cs_sz = _parse_subcache_mappings(p)
+        out.append((p, maps, cs_off, cs_sz))
+    return out
+
+
+def _find_dsc_image_text_range(ref_dsc: Path, subcaches: list[tuple[Path, list[tuple[int, int, int]], int, int]], image_path: str) -> tuple[int, int]:
+    """Return (text_start_va, text_end_va) for an image inside the DSC without spawning external tools."""
+    data = ref_dsc.read_bytes()
+    images_off, images_cnt = struct.unpack_from("<II", data, 0x18)
+    if images_cnt == 0:
+        images_off, images_cnt = struct.unpack_from("<II", data, 0x1C0)
+    target_va = None
+    for i in range(images_cnt):
+        addr, _modt, _ino, poff, _pad = struct.unpack_from("<QQQII", data, images_off + i * 32)
+        end = data.find(b"\x00", poff)
+        if data[poff:end].decode("utf-8", "ignore") == image_path:
+            target_va = addr
+            break
+    if target_va is None:
+        raise LookupError(f"Image {image_path} not found in {ref_dsc}")
+    p, foff = _locate_va(subcaches, target_va)
+    with open(p, "rb") as f:
+        f.seek(foff)
+        hdr = f.read(0x4000)
+    magic, _ct, _cst, _ft, ncmds, _szcmds, _flags, _res = struct.unpack_from("<IIIIIIII", hdr, 0)
+    if magic != 0xFEEDFACF:
+        raise AssertionError(f"Expected MH_MAGIC_64 at {target_va:#x} ({image_path}), got {magic:#x}")
+    pos = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", hdr, pos)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            segname = hdr[pos + 8 : pos + 24].rstrip(b"\x00").decode("ascii", "ignore")
+            vmaddr, vmsize = struct.unpack_from("<QQ", hdr, pos + 24)
+            if segname == "__TEXT":
+                return (vmaddr, vmaddr + vmsize)
+        pos += cmdsize
+    raise LookupError(f"No __TEXT segment in {image_path} @ {target_va:#x}")
+
+
+def _locate_va(subcaches, va: int) -> tuple[Path, int]:
+    for p, maps, _cs_off, _cs_sz in subcaches:
+        for a, b, foff in maps:
+            if a <= va < b:
+                return p, foff + (va - a)
+    raise LookupError(f"VA {va:#x} not found in any staged subcache")
+
+
+def _disasm_dsc_image(ref_dsc: Path, image_path: str, ipsw_bin: str) -> dict[str, list[tuple[int, str]]]:
+    tmp = Path(tempfile.mkdtemp(prefix="macosonipad_pdsc_"))
+    try:
+        subprocess.run(
+            [ipsw_bin, "dyld", "extract", str(ref_dsc), image_path, "-o", str(tmp)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        extracted = tmp / Path(image_path).name
+        out = subprocess.check_output(["otool", "-tv", str(extracted)], text=True, stderr=subprocess.DEVNULL)
+        funcs: dict[str, list[tuple[int, str]]] = {}
+        cur: str | None = None
+        for line in out.splitlines():
+            if line.endswith(":") and not line.startswith(("0", "\t", " ")):
+                cur = line[:-1]
+                funcs.setdefault(cur, [])
+                continue
+            if cur is None:
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                try:
+                    va = int(parts[0], 16)
+                    funcs[cur].append((va, parts[1].strip()))
+                except ValueError:
+                    pass
+        return funcs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _find_mov_w1_in_func(
+    funcs: dict[str, list[tuple[int, str]]],
+    fn_name: str,
+    sel: int,
+    fallback_sel: int | None = None,
+) -> int:
+    insns = funcs.get(fn_name)
+    if not insns:
+        raise LookupError(f"Function {fn_name} not found in extracted DSC image")
+
+    def _search(val: int) -> list[int]:
+        want = f"mov\tw1, #{val:#x}"
+        idxs = [i for i, (_va, text) in enumerate(insns) if text == want]
+        if len(idxs) > 1:
+            # Disambiguate IOConnectCall*Method (4+ args) from 2-arg calls like os_log_type_enabled(log, 0x11)
+            filtered = []
+            for idx in idxs:
+                for j in range(idx + 1, min(len(insns), idx + 12)):
+                    t = insns[j][1]
+                    if t.startswith("bl\t") or t.startswith("b\t"):
+                        break
+                    if any(r in t for r in ("\tw2,", "\tx2,", "\tw3,", "\tx3,", "\tw4,", "\tx4,", "\tx5,", "\tx6,", "\tx7,")):
+                        filtered.append(idx)
+                        break
+            if len(filtered) == 1:
+                idxs = filtered
+        return [insns[i][0] for i in idxs]
+
+    hits = _search(sel)
+    if not hits and fallback_sel is not None:
+        hits = _search(fallback_sel)
+    if len(hits) != 1:
+        raise LookupError(f"{fn_name}: expected 1 `mov w1, #{sel:#x}`, found {len(hits)}: {[hex(h) for h in hits]}")
+    return hits[0]
+
+
+def _find_bl_after_mov_w1(funcs: dict[str, list[tuple[int, str]]], fn_name: str, sel: int) -> int:
+    insns = funcs.get(fn_name)
+    if not insns:
+        raise LookupError(f"Function {fn_name} not found")
+    want = f"mov\tw1, #{sel:#x}"
+    hits = []
+    for idx, (va, text) in enumerate(insns):
+        if text == want:
+            for j in range(idx + 1, min(len(insns), idx + 12)):
+                t2 = insns[j][1]
+                if t2.startswith("bl\t") or t2 in ("mov\tw0, #0x1", "mov\tw0, #0x0"):
+                    hits.append(insns[j][0])
+                    break
+    if len(hits) != 1:
+        raise LookupError(f"{fn_name}: expected 1 BL after `{want}`, found {len(hits)}")
+    return hits[0]
+
+
+def _update_subcache_codesign(path: Path, cs_off: int, cs_sz: int, dirty_offsets: set[int]) -> bytes:
+    with open(path, "r+b") as f:
+        f.seek(cs_off)
+        sb = bytearray(f.read(cs_sz))
+        magic, _sb_len, count = struct.unpack_from(">III", sb, 0)
+        if magic != 0xFADE0CC0:
+            raise ValueError(f"{path.name}: expected CS_SuperBlob 0xfade0cc0, got {magic:#x}")
+
+        cd_off = None
+        for i in range(count):
+            btype, boff = struct.unpack_from(">II", sb, 12 + i * 8)
+            if btype == 0:  # CSSLOT_CODEDIRECTORY
+                cd_off = boff
+                break
+        if cd_off is None:
+            raise ValueError(f"{path.name}: no CSSLOT_CODEDIRECTORY in CS_SuperBlob")
+
+        (
+            cmagic, clen, _cver, _cflags, hash_off, _ident_off,
+            _n_spec, n_code, code_lim, hash_size, hash_type, _plat, page_shift
+        ) = struct.unpack_from(">IIIIIIIIIbbbb", sb, cd_off)
+        if cmagic != 0xFADE0C02 or hash_type != 2 or hash_size != 32:
+            raise ValueError(f"{path.name}: unexpected CodeDirectory")
+
+        page_sz = 1 << page_shift
+        dirty_pages = sorted({off // page_sz for off in dirty_offsets})
+        for pg in dirty_pages:
+            if pg >= n_code:
+                raise ValueError(f"{path.name}: modified page {pg} >= nCodeSlots {n_code}")
+            pg_off = pg * page_sz
+            pg_len = min(page_sz, code_lim - pg_off)
+            f.seek(pg_off)
+            digest = hashlib.sha256(f.read(pg_len)).digest()
+            slot_pos = cd_off + hash_off + pg * hash_size
+            sb[slot_pos : slot_pos + hash_size] = digest
+
+        f.seek(cs_off + cd_off)
+        f.write(sb[cd_off : cd_off + clen])
+        f.flush()
+
+        for pg in dirty_pages:
+            pg_off = pg * page_sz
+            pg_len = min(page_sz, code_lim - pg_off)
+            f.seek(pg_off)
+            if bytes(sb[cd_off + hash_off + pg * hash_size : cd_off + hash_off + (pg + 1) * hash_size]) != hashlib.sha256(f.read(pg_len)).digest():
+                raise AssertionError(f"{path.name}: page {pg} SHA-256 verification failed!")
+
+        cdhash = hashlib.sha256(sb[cd_off : cd_off + clen]).digest()[:20]
+        print(f"  [CS] {path.name}: re-hashed {len(dirty_pages)}x{page_sz // 1024}KiB pages -> cdhash={cdhash.hex()}")
+        return cdhash
+
+
+def patch_dsc_dir(
+    dsc_dir: Path,
+    cdhash_out: Path | None = None,
+    ref_dsc: Path | None = None,
+    ipsw_bin: str | None = None,
+) -> dict[str, str]:
+    ipsw = ipsw_bin or shutil.which("ipsw") or "/opt/homebrew/bin/ipsw"
+    subcaches = _index_subcaches(dsc_dir)
+    if not subcaches:
+        raise FileNotFoundError(f"No dyld_shared_cache_arm64e* files found in {dsc_dir}")
+    ref = ref_dsc if ref_dsc is not None else (dsc_dir / "dyld_shared_cache_arm64e")
+
+    print(f"Patching macOS 27.3 dyld_shared_cache subcaches in {dsc_dir} (dynamic VA resolution)...")
+    dirty_by_file: dict[Path, set[int]] = {}
+    meta_by_file = {p: (cs_off, cs_sz) for p, _maps, cs_off, cs_sz in subcaches}
+    handles: dict[Path, object] = {}
+
+    def get_fh(p: Path):
+        if p not in handles:
+            handles[p] = open(p, "r+b")
+        return handles[p]
+
+    def mark_dirty(p: Path, foff: int, length: int) -> None:
+        s = dirty_by_file.setdefault(p, set())
+        for off in range(foff, foff + length, 4096):
+            s.add(off)
+        s.add(foff + length - 1)
+
+    def patch_u32_va(va: int, exp: int | None, new: int, label: str, bl_ok: bool = False) -> None:
+        p, foff = _locate_va(subcaches, va)
+        f = get_fh(p)
+        f.seek(foff)
+        cur = struct.unpack("<I", f.read(4))[0]
+        if cur == new:
+            pass
+        elif (exp is not None and cur == exp) or (bl_ok and (cur & 0xFC000000) == 0x94000000):
+            f.seek(foff)
+            f.write(struct.pack("<I", new))
+        else:
+            raise AssertionError(f"{label} @ {va:#x}: unexpected {cur:#010x} (expected {exp})")
+        mark_dirty(p, foff, 4)
+
+    try:
+        # 1. libsystem_platform.dylib: _OSAtomicFifoEnqueue / Dequeue
+        plat_funcs = _disasm_dsc_image(ref, "/usr/lib/system/libsystem_platform.dylib", ipsw)
+        for name, words in [
+            ("_OSAtomicFifoEnqueue", FIFO_ENQUEUE_WORDS),
+            ("_OSAtomicFifoDequeue", FIFO_DEQUEUE_WORDS),
+        ]:
+            va = plat_funcs[name][0][0]
+            p, foff = _locate_va(subcaches, va)
+            f = get_fh(p)
+            f.seek(foff)
+            cur = list(struct.unpack(f"<{len(words)}I", f.read(len(words) * 4)))
+            if cur == words:
+                print(f"  [SKIP] {name} @ {va:#x} already patched")
+            else:
+                if (cur[0] & 0x9F00001F) != 0x90000008 or (cur[1] & 0xFFC003FF) != 0x91000108:
+                    raise AssertionError(f"Unexpected prologue at {name} ({va:#x}): {cur[0]:#x} {cur[1]:#x}")
+                f.seek(foff)
+                f.write(struct.pack(f"<{len(words)}I", *words))
+                print(f"  [OK] {name:24s} @ {va:#x} ({len(words) * 4} B per-queue spinlock)")
+            mark_dirty(p, foff, len(words) * 4)
+
+        # 2. IOSurface.framework: 12 shifted selectors + 3 macOS-only BL neutralizations
+        iso_funcs = _disasm_dsc_image(ref, "/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", ipsw)
+        for fn_name, mac_sel, ipad_sel in IOSURFACE_SELECTORS:
+            va = _find_mov_w1_in_func(iso_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
+        print(f"  [OK] Patched all {len(IOSURFACE_SELECTORS)} IOSurfaceRootUserClient selectors")
+        for fn_name, mac_sel, repl in IOSURFACE_MACONLY_BLS:
+            va = _find_bl_after_mov_w1(iso_funcs, fn_name, mac_sel)
+            patch_u32_va(va, None, repl, f"{fn_name} (sel {mac_sel})", bl_ok=True)
+        print(f"  [OK] Neutralized {len(IOSURFACE_MACONLY_BLS)} macOS-only IOSurfaceRootUserClient calls")
+
+        # 3. IOGPU.framework: type bit-4, GetSurfaceInfo, and 47 shifted selectors
+        iogpu_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU", ipsw)
+        cwo_insns = iogpu_funcs["_IOGPUDeviceCreateWithOptions"]
+        cwo_hits = [va for va, t in cwo_insns if t in ("mov\tw8, #0x5", "mov\tw8, #0x1")]
+        # First `mov w8, #0x5` (or already-patched #0x1 at the same prologue offset before IOServiceOpen)
+        cwo_va = next(va for va, t in cwo_insns if t == "mov\tw8, #0x5") if any(t == "mov\tw8, #0x5" for _, t in cwo_insns) else cwo_hits[0]
+        patch_u32_va(cwo_va, enc_movz_w(8, 5), enc_movz_w(8, 1), "_IOGPUDeviceCreateWithOptions")
+        print(f"  [OK] _IOGPUDeviceCreateWithOptions @ {cwo_va:#x}: type 5 -> 1")
+
+        gsi_insns = iogpu_funcs["_IOGPUDeviceGetSurfaceInfo"]
+        gsi_va = None
+        for idx in range(len(gsi_insns) - 2):
+            t0, t1, t2 = gsi_insns[idx][1], gsi_insns[idx + 1][1], gsi_insns[idx + 2][1]
+            if (t0 == "mov\tx6, #0x0" and t1 == "mov\tx7, #0x0" and t2.startswith("bl\t")) or (
+                t0.startswith("cbz\tx19") and t1 == "stp\txzr, xzr, [x19]"
+            ):
+                gsi_va = gsi_insns[idx][0]
+                break
+        if gsi_va is None:
+            raise LookupError("Could not find IOConnectCallMethod inside _IOGPUDeviceGetSurfaceInfo")
+        p_gsi, foff_gsi = _locate_va(subcaches, gsi_va)
+        f_gsi = get_fh(p_gsi)
+        f_gsi.seek(foff_gsi)
+        w0, w1, w2 = struct.unpack("<III", f_gsi.read(12))
+        repl_si = (0xB4000053, 0xA9007E7F, 0x52800000)
+        if (w0, w1, w2) != repl_si:
+            if w0 != 0xD2800006 or w1 != 0xD2800007 or (w2 & 0xFC000000) != 0x94000000:
+                raise AssertionError(f"_IOGPUDeviceGetSurfaceInfo unexpected insns @ {gsi_va:#x}")
+            f_gsi.seek(foff_gsi)
+            f_gsi.write(struct.pack("<III", *repl_si))
+        mark_dirty(p_gsi, foff_gsi, 12)
+        print(f"  [OK] _IOGPUDeviceGetSurfaceInfo    @ {gsi_va:#x}: zero out16 + return 0")
+
+        for fn_name, mac_sel, ipad_sel in IOGPU_SELECTORS:
+            va = _find_mov_w1_in_func(iogpu_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
+        print(f"  [OK] Patched all {len(IOGPU_SELECTORS)} IOGPUDeviceUserClient selectors")
+
+        # 4. IOAccelerator.framework: 12 shifted selectors
+        ioa_funcs = _disasm_dsc_image(ref, "/System/Library/PrivateFrameworks/IOAccelerator.framework/Versions/A/IOAccelerator", ipsw)
+        for fn_name, mac_sel, ipad_sel in IOACCEL_SELECTORS:
+            va = _find_mov_w1_in_func(ioa_funcs, fn_name, mac_sel, fallback_sel=ipad_sel)
+            patch_u32_va(va, enc_movz_w(1, mac_sel), enc_movz_w(1, ipad_sel), fn_name)
+        print(f"  [OK] Patched all {len(IOACCEL_SELECTORS)} IOAccelerator UserClient selectors")
+
+        # 5. libobjc.A.dylib + libswiftCore.dylib: narrow 47-bit ISA/FAST_DATA mask
+        #    (#0x7ffffffffff8, bits 46..3) -> 43-bit (#0x7fffffffff8, bits 42..3) for A12/A12X/A12Z/A13
+        #    hardware where TCR_EL1.T0SZ=21 puts PAC signature bits in [55:43].
+        for img_path in ("/usr/lib/libobjc.A.dylib", "/usr/lib/swift/libswiftCore.dylib"):
+            t_start, t_end = _find_dsc_image_text_range(ref, subcaches, img_path)
+            p_img, foff_img = _locate_va(subcaches, t_start)
+            t_len = t_end - t_start
+            f_img = get_fh(p_img)
+            f_img.seek(foff_img)
+            buf = bytearray(f_img.read(t_len))
+            patched_cnt = 0
+            already_cnt = 0
+            for o in range(0, t_len, 4):
+                w = struct.unpack_from("<I", buf, o)[0]
+                op_masked = w & 0x9FFFFC00
+                # Matches 64-bit AND (0x92), ORR/MOV (0xb2), ANDS (0xf2) with N=1, immr=61, imms=43 (#0x7ffffffffff8)
+                if op_masked == 0x927DAC00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                    struct.pack_into("<I", buf, o, w - 0x1000)  # imms 43 -> 39 (#0x7fffffffff8)
+                    mark_dirty(p_img, foff_img + o, 4)
+                    patched_cnt += 1
+                elif op_masked == 0x927D9C00 and (w >> 24) in (0x92, 0xB2, 0xF2):
+                    already_cnt += 1
+            if patched_cnt:
+                f_img.seek(foff_img)
+                f_img.write(buf)
+                print(f"  [OK] {Path(img_path).name:24s}: narrowed {patched_cnt} 47-bit ISA_MASK -> 43-bit (#0x7fffffffff8)")
+            elif already_cnt:
+                print(f"  [SKIP] {Path(img_path).name:22s}: already 43-bit ({already_cnt} sites)")
+            else:
+                raise LookupError(f"Found 0 47-bit ISA_MASK sites in {img_path} ({t_start:#x}..{t_end:#x})")
+    finally:
+        for fh in handles.values():
+            fh.close()
+
+    res: dict[str, str] = {}
+    for p in sorted(dirty_by_file):
+        cs_off, cs_sz = meta_by_file[p]
+        h = _update_subcache_codesign(p, cs_off, cs_sz, dirty_by_file[p])
+        res[p.name] = h.hex()
+
+    out_file = cdhash_out or (dsc_dir / "patched_dsc_cdhashes.txt")
+    out_file.write_text("\n".join(f"{h} {n}" for n, h in res.items()) + "\n")
+    print(f"Wrote updated subcache cdhashes -> {out_file}")
+    return res
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Dynamically patch macOS 27.3 DSC subcaches in-place")
+    ap.add_argument("dsc_dir", type=Path, help="Directory containing staged dyld_shared_cache_arm64e.*")
+    ap.add_argument("--ref-dsc", type=Path, default=None, help="Full reference DSC (for --minimal-test subsets)")
+    ap.add_argument("--cdhash-out", type=Path, default=None, help="Output file for updated 20-byte hex cdhashes")
+    args = ap.parse_args()
+    patch_dsc_dir(args.dsc_dir, args.cdhash_out, ref_dsc=args.ref_dsc)
+
+
+if __name__ == "__main__":
+    main()

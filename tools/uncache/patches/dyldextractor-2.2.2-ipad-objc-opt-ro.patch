@@ -1,0 +1,11 @@
+--- a/DyldExtractor/converter/objc_fixer.py
++++ b/DyldExtractor/converter/objc_fixer.py
+@@ -490,7 +490,7 @@
+ 		# selector base is objc_opt_t.relativeMethodSelectorBaseAddressOffset (int64 @ +40
+ 		# from the start of __objc_opt_ro: version,flags,8*int32 offsets, then the int64).
+ 		# See dyld include/objc-shared-cache.h.
+-		if objcScoffs is None and objcOptRo is not None:
++		if objcOptRo is not None:
+ 			optOff, ctx = self._dyldCtx.convertAddr(objcOptRo.addr)
+ 			rmsbao = ctx.readFormat("<q", optOff + 40)[0]
+ 			if rmsbao != 0:

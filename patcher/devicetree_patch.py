@@ -1,0 +1,254 @@
+"""Binary Apple DeviceTree (ADT) parser, patcher, and lossless serializer.
+
+Modifies an iPadOS 27.3 DeviceTree (j417ap / j420ap) in-place for macOS 27.3 boot:
+  - /product/artwork-device-idiom = "mac"
+  - /chosen/amfi-allows-trust-cache-load = 1
+  - /chosen/amfi-only-platform-code = 0
+  - /chosen/asmb/lp-sip0 = 0, /chosen/asmb/lp-sip1 = 1 (CSR_ALLOW_UNAUTHENTICATED_ROOT)
+  - Optional /filesystems/fstab overrides (single-volume root / custom vol.fs_spec)
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ADT_PROP_NAME_LEN = 32
+ADT_PROP_TEMPLATE_BIT = 0x80000000
+
+
+@dataclass
+class AdtProp:
+    name: str
+    value: bytes
+    is_template: bool = False
+
+
+@dataclass
+class AdtNode:
+    props: list[AdtProp] = field(default_factory=list)
+    children: list["AdtNode"] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        for p in self.props:
+            if p.name == "name":
+                return p.value.rstrip(b"\x00").decode("ascii", errors="replace")
+        return ""
+
+    def get_prop(self, name: str) -> AdtProp | None:
+        for p in self.props:
+            if p.name == name:
+                return p
+        return None
+
+    def set_prop(self, name: str, value: bytes, is_template: bool = False) -> None:
+        for p in self.props:
+            if p.name == name:
+                p.value = value
+                p.is_template = is_template
+                return
+        self.props.append(AdtProp(name=name, value=value, is_template=is_template))
+
+    def get_child(self, name: str) -> "AdtNode | None":
+        for c in self.children:
+            if c.name == name:
+                return c
+        return None
+
+    def ensure_child(self, name: str) -> "AdtNode":
+        c = self.get_child(name)
+        if c is not None:
+            return c
+        c = AdtNode(props=[AdtProp("name", name.encode("ascii") + b"\x00")])
+        self.children.append(c)
+        return c
+
+    def resolve(self, path: str) -> "AdtNode | None":
+        cur: AdtNode | None = self
+        for part in path.strip("/").split("/"):
+            if not part:
+                continue
+            if cur is None:
+                return None
+            cur = cur.get_child(part)
+        return cur
+
+
+def _parse_node(buf: bytes, off: int) -> tuple[AdtNode, int]:
+    nprops, nchildren = struct.unpack_from("<II", buf, off)
+    off += 8
+    props: list[AdtProp] = []
+    for _ in range(nprops):
+        raw_name = buf[off : off + ADT_PROP_NAME_LEN]
+        name = raw_name.split(b"\x00", 1)[0].decode("ascii")
+        raw_len = struct.unpack_from("<I", buf, off + ADT_PROP_NAME_LEN)[0]
+        off += ADT_PROP_NAME_LEN + 4
+        is_tmpl = bool(raw_len & ADT_PROP_TEMPLATE_BIT)
+        plen = raw_len & ~ADT_PROP_TEMPLATE_BIT
+        val = buf[off : off + plen]
+        off += (plen + 3) & ~3
+        props.append(AdtProp(name=name, value=val, is_template=is_tmpl))
+
+    children: list[AdtNode] = []
+    for _ in range(nchildren):
+        child, off = _parse_node(buf, off)
+        children.append(child)
+    return AdtNode(props=props, children=children), off
+
+
+def parse_adt(data: bytes) -> AdtNode:
+    root, end = _parse_node(data, 0)
+    if end != len(data):
+        raise ValueError(f"ADT trailing bytes: parsed {end}, total {len(data)}")
+    return root
+
+
+def serialize_adt(node: AdtNode) -> bytes:
+    out = bytearray()
+
+    def emit(n: AdtNode) -> None:
+        out.extend(struct.pack("<II", len(n.props), len(n.children)))
+        for p in n.props:
+            nb = p.name.encode("ascii")
+            if len(nb) >= ADT_PROP_NAME_LEN:
+                raise ValueError(f"ADT property name too long: {p.name}")
+            out.extend(nb + b"\x00" * (ADT_PROP_NAME_LEN - len(nb)))
+            raw_len = len(p.value) | (ADT_PROP_TEMPLATE_BIT if p.is_template else 0)
+            out.extend(struct.pack("<I", raw_len))
+            out.extend(p.value)
+            pad = (-len(p.value)) & 3
+            if pad:
+                out.extend(b"\x00" * pad)
+        for c in n.children:
+            emit(c)
+
+    emit(node)
+    return bytes(out)
+
+
+def patch_devicetree_for_macos(
+    in_path: str | Path,
+    out_path: str | Path,
+    system_spec: str | None = None,
+    data_spec: str | None = None,
+    single_volume: bool = True,
+    boot_uuid: str | None = None,
+    boot_manifest_hash: str | None = None,
+) -> list[str]:
+    """Apply macOS 27.3 DeviceTree mutations onto an iPadOS 27.3 ADT."""
+    raw = Path(in_path).read_bytes()
+    root = parse_adt(raw)
+    # Sanity check: lossless roundtrip before mutation
+    if serialize_adt(root) != raw:
+        raise AssertionError("ADT lossless roundtrip check failed!")
+
+    changes: list[str] = []
+
+    product = root.resolve("/product")
+    if product is None:
+        raise LookupError("/product node missing in DeviceTree")
+    product.set_prop("artwork-device-idiom", b"mac\x00")
+    product.set_prop("partition-style", b"macOS\x00")
+    product.set_prop("has-round-cornered-mac-display", struct.pack("<I", 1))
+    changes.append(
+        '/product/artwork-device-idiom = "mac", partition-style = "macOS", has-round-cornered-mac-display = 1'
+    )
+
+    # PROLED XDR MacBook Pro (Mac17,11 k114cap / Mac17,12 k116sap) native touchscreen pairing:
+    # macOS 27.3 HSTouchHIDService.plugin searches up the IOService plane from AppleMultitouchDevice
+    # for `service-display` (<AAPL,phandle> of /arm-io/disp0), reads `IOMFBUUID` from disp0, and
+    # exposes `displayUUID` so SkyLight's WSHIDDisplayEventListener activates BKHIDDirectTouchEventProcessor.
+    disp0 = root.resolve("/arm-io/disp0")
+    disp0_ph = disp0.get_prop("AAPL,phandle") if disp0 is not None else None
+    if disp0_ph is not None:
+        mt_nodes: list[tuple[str, AdtNode]] = []
+
+        def _find_mt(node: AdtNode, path: str = "") -> None:
+            cur = f"{path}/{node.name}" if path else node.name
+            if node.name == "multi-touch":
+                mt_nodes.append((cur, node))
+            for child in node.children:
+                _find_mt(child, cur)
+
+        arm_io = root.resolve("/arm-io")
+        if arm_io is not None:
+            _find_mt(arm_io, "")
+        for mt_path, mt_node in mt_nodes:
+            mt_node.set_prop("service-display", disp0_ph.value)
+            mt_node.set_prop("hid-early-boot-options", struct.pack("<I", 1))
+            ph_val = struct.unpack("<I", disp0_ph.value)[0]
+            changes.append(
+                f"{mt_path}: service-display = {ph_val:#x} (disp0 phandle -> PROLED XDR DirectTouch)"
+            )
+
+    chosen = root.resolve("/chosen")
+    if chosen is None:
+        raise LookupError("/chosen node missing in DeviceTree")
+    chosen.set_prop("amfi-allows-trust-cache-load", struct.pack("<I", 1))
+    chosen.set_prop("amfi-only-platform-code", struct.pack("<I", 0))
+    chosen.set_prop("allow-whitelist-disable", struct.pack("<I", 1))
+    changes.append("/chosen/amfi-allows-trust-cache-load = 1, amfi-only-platform-code = 0")
+
+    if boot_uuid and boot_manifest_hash:
+        # Note: Do NOT set /chosen/boot-uuid (overrides rd=disk1s8 and hangs bsd_init waiting for boot-uuid-media).
+        bop = f"/{boot_uuid}/boot/{boot_manifest_hash.upper()}"
+        chosen.set_prop("boot-objects-path", bop.encode("ascii") + b"\x00")
+        changes.append(f"/chosen/boot-objects-path = {bop}")
+
+    asmb = chosen.ensure_child("asmb")
+    asmb.set_prop("lp-sip0", struct.pack("<Q", 0))
+    asmb.set_prop("lp-sip1", struct.pack("<Q", 1))  # CSR_ALLOW_UNAUTHENTICATED_ROOT
+    changes.append("/chosen/asmb/lp-sip0 = 0, lp-sip1 = 1")
+
+    fstab = root.resolve("/filesystems/fstab")
+    if fstab is not None:
+        if single_volume:
+            # In single-volume layout, strip iPadOS secondary fstab entries that would try to mount
+            # native iPadOS Data/xART/Preboot/Hardware volumes onto our macOS root!
+            kept = []
+            for entry in fstab.children:
+                if entry.name == "system-vol":
+                    entry.set_prop("vol.fs_type", b"rw\x00")
+                    entry.set_prop("vol.fs_mntopts", b"\x00")  # allow suid!
+                    if system_spec:
+                        entry.set_prop("vol.fs_spec", system_spec.encode("ascii") + b"\x00")
+                    kept.append(entry)
+            fstab.children = kept
+            changes.append(
+                f"/filesystems/fstab pruned to single rw system-vol (suid allowed, spec={system_spec})"
+            )
+            # Prune /arm-io/sep/iop-sep-nub/xART and disable sepfw-load-at-boot so macOS
+            # launchd's `data-protection` boot task (`init_data_protection` / `seputil`) exits 0
+            # cleanly instead of panicking over missing Mac-only `/System/Volumes/xarts/<UUID>.gl`
+            # or `/System/Volumes/iSCPreboot/SFR/current/sep-firmware.img4`.
+            sep_nub = root.resolve("/arm-io/sep/iop-sep-nub")
+            if sep_nub is not None:
+                before = len(sep_nub.children)
+                sep_nub.children = [c for c in sep_nub.children if c.name != "xART"]
+                if len(sep_nub.children) != before:
+                    changes.append(
+                        "/arm-io/sep/iop-sep-nub/xART pruned (skip macOS gigalocker init)"
+                    )
+            chosen.set_prop("sepfw-load-at-boot", struct.pack("<I", 0))
+            chosen.set_prop("protected-data-access", struct.pack("<I", 0))
+            changes.append(
+                "/chosen/sepfw-load-at-boot = 0, protected-data-access = 0 (skip Mac iSCPreboot SEP reload)"
+            )
+        else:
+            for entry in fstab.children:
+                if entry.name == "system-vol" and system_spec:
+                    entry.set_prop("vol.fs_spec", system_spec.encode("ascii") + b"\x00")
+                    entry.set_prop("vol.fs_mntopts", b"\x00")
+                    changes.append(f"/filesystems/fstab/system-vol vol.fs_spec = {system_spec}")
+                elif entry.name == "data-vol" and data_spec:
+                    entry.set_prop("vol.fs_spec", data_spec.encode("ascii") + b"\x00")
+                    entry.set_prop("vol.fs_mntopts", b"\x00")
+                    changes.append(f"/filesystems/fstab/data-vol vol.fs_spec = {data_spec}")
+
+    out_bytes = serialize_adt(root)
+    # Re-parse to guarantee structural validity
+    parse_adt(out_bytes)
+    Path(out_path).write_bytes(out_bytes)
+    return changes

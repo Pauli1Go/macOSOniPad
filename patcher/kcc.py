@@ -86,7 +86,7 @@ def compile_cave(
             "-march=armv8.3-a",
             "-mgeneral-regs-only",
             "-ffixed-x18",
-            "-Os",
+            "-Oz",
             "-fno-strict-aliasing",
             "-ffreestanding",
             "-fno-pic",

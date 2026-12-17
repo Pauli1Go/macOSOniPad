@@ -18,6 +18,15 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
        - All 47 IOGPUDeviceUserClient selectors (26Cxx -> 24Cxx)
   4. IOAccelerator.framework (subcache .05):
        - All 12 IOAccelDeviceUserClient / IOAccelSharedUserClient selectors (26Cxx -> 24Cxx)
+  5. libobjc.A.dylib + libswiftCore.dylib (subcache .01):
+       - Narrow 47-bit ISA_MASK (#0x7ffffffffff8) -> 43-bit (#0x7fffffffff8) for A12/A13 T0SZ=21.
+  6. SkyLight.framework (subcache .01):
+       - _WSInitialize: tolerate missing legacy IOHIDSystem without -virtualonly (skip
+         open_event_driver on empty iterator and jump past legacy IOHIDSetEventsEnable right
+         after initializing sCGXEventTap[0], landing directly on _CGSMouseStateCreate).
+       - _WSDisplayRenderSpaceReferenceToScreenTransform: route rotation==0 to the built-in
+         270° (0x10e) matrix so the portrait grape sensor (16012x22924) maps 1:1 onto the
+         landscapeRight (2388x1668) display (x'=y, y'=1-x).
 """
 
 from __future__ import annotations
@@ -35,6 +44,27 @@ from pathlib import Path
 
 def enc_movz_w(rd: int, imm16: int) -> int:
     return 0x52800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def enc_cbz_w(rt: int, src_va: int, dst_va: int) -> int:
+    delta = (dst_va - src_va) // 4
+    if not (-(1 << 18) <= delta < (1 << 18)) or (dst_va - src_va) % 4 != 0:
+        raise ValueError(f"cbz target out of range: {src_va:#x} -> {dst_va:#x}")
+    return 0x34000000 | ((delta & 0x7FFFF) << 5) | (rt & 31)
+
+
+def enc_b(src_va: int, dst_va: int) -> int:
+    delta = (dst_va - src_va) // 4
+    if not (-(1 << 25) <= delta < (1 << 25)) or (dst_va - src_va) % 4 != 0:
+        raise ValueError(f"b target out of range: {src_va:#x} -> {dst_va:#x}")
+    return 0x14000000 | (delta & 0x03FFFFFF)
+
+
+def enc_b_cond(cond: int, src_va: int, dst_va: int) -> int:
+    delta = (dst_va - src_va) // 4
+    if not (-(1 << 18) <= delta < (1 << 18)) or (dst_va - src_va) % 4 != 0:
+        raise ValueError(f"b.cond target out of range: {src_va:#x} -> {dst_va:#x}")
+    return 0x54000000 | ((delta & 0x7FFFF) << 5) | (cond & 0xF)
 
 
 # Verified 4-thread unit-tested ARM64 machine code for OSAtomicFifoEnqueue (68 B) & Dequeue (72 B)
@@ -269,6 +299,55 @@ def _disasm_dsc_image(ref_dsc: Path, image_path: str, ipsw_bin: str) -> dict[str
                 except ValueError:
                     pass
         return funcs
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _disasm_dsc_func(ref_dsc: Path, image_path: str, symbol: str, ipsw_bin: str) -> list[tuple[int, str]]:
+    """Extract a single image from ref_dsc and disassemble just one symbol with verbose annotations."""
+    tmp = Path(tempfile.mkdtemp(prefix="macosonipad_pdsc_"))
+    try:
+        subprocess.run(
+            [ipsw_bin, "dyld", "extract", str(ref_dsc), image_path, "-o", str(tmp)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        extracted = tmp / Path(image_path).name
+        proc = subprocess.Popen(
+            ["otool", "-tV", "-p", symbol, str(extracted)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        insns: list[tuple[int, str]] = []
+        seen = False
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            s = line.rstrip("\n")
+            if s.endswith(":") and not s.startswith(("0", "\t", " ")):
+                if seen:
+                    break
+                if s[:-1] == symbol:
+                    seen = True
+                continue
+            if not seen:
+                continue
+            parts = s.split("\t", 1)
+            if len(parts) == 2:
+                try:
+                    insns.append((int(parts[0], 16), parts[1].strip()))
+                except ValueError:
+                    pass
+        proc.stdout.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if not insns:
+            raise LookupError(f"Symbol {symbol} not found in {image_path}")
+        return insns
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -529,6 +608,125 @@ def patch_dsc_dir(
                 print(f"  [SKIP] {Path(img_path).name:22s}: already 43-bit ({already_cnt} sites)")
             else:
                 raise LookupError(f"Found 0 47-bit ISA_MASK sites in {img_path} ({t_start:#x}..{t_end:#x})")
+
+        # 6. SkyLight.framework: _WSInitialize — tolerate missing legacy IOHIDSystem without -virtualonly
+        #    so sCGXEventTap[0] = paciza(sHIDContinuation) and CGSMouseStateCreate still initialize.
+        ws_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+            "_WSInitialize",
+            ipsw,
+        )
+        # Site 1: `tbnz wN, #0x0, <skip_va>` -> literal "IOHIDSystem" -> `cbz wR, <err_va>` => `cbz wR, <skip_va>`
+        site1_va = site1_reg = skip_va = None
+        for i, (va, text) in enumerate(ws_insns):
+            if '"IOHIDSystem"' not in text:
+                continue
+            for j in range(max(0, i - 20), i):
+                m = re.match(r"tbnz\tw\d+,\s*#0x0,\s*(0x[0-9a-fA-F]+)", ws_insns[j][1])
+                if m:
+                    skip_va = int(m.group(1), 16)
+                    break
+            if skip_va is None:
+                continue
+            for k in range(i + 1, min(len(ws_insns), i + 24)):
+                m = re.match(r"cbz\tw(\d+),\s*(0x[0-9a-fA-F]+)", ws_insns[k][1])
+                if m:
+                    reg = int(m.group(1))
+                    tgt = int(m.group(2), 16)
+                    if tgt == skip_va or tgt > ws_insns[k][0] + 0x200:
+                        site1_va = ws_insns[k][0]
+                        site1_reg = reg
+                        break
+            if site1_va is not None:
+                break
+        if site1_va is None or site1_reg is None or skip_va is None:
+            raise LookupError("Could not locate _WSInitialize IOHIDSystem cbz site in SkyLight")
+        p_s1, foff_s1 = _locate_va(subcaches, site1_va)
+        f_s1 = get_fh(p_s1)
+        f_s1.seek(foff_s1)
+        cur_s1 = struct.unpack("<I", f_s1.read(4))[0]
+        new_s1 = enc_cbz_w(site1_reg, site1_va, skip_va)
+        if cur_s1 != new_s1:
+            if (cur_s1 & 0xFF00001F) != (0x34000000 | site1_reg):
+                raise AssertionError(f"_WSInitialize site1 @ {site1_va:#x}: unexpected {cur_s1:#010x}")
+            f_s1.seek(foff_s1)
+            f_s1.write(struct.pack("<I", new_s1))
+        mark_dirty(p_s1, foff_s1, 4)
+        print(f"  [OK] SkyLight _WSInitialize site1  @ {site1_va:#x}: cbz w{site1_reg}, {skip_va:#x} ({new_s1:#010x})")
+
+        # Site 2: right after `_CGXSetStaticCursors` ... `paciza xR; stp xR, xzr, [xD]` (sCGXEventTap[0]),
+        #         replace `adrp` (IOHIDSetEventsEnable) with `b _CGSMouseStateCreate_bl`.
+        mouse_va = None
+        for va, text in ws_insns:
+            if re.match(r"bl\t_CGSMouseStateCreate\b", text):
+                if mouse_va is not None:
+                    raise LookupError("Multiple `bl _CGSMouseStateCreate` calls in _WSInitialize")
+                mouse_va = va
+        if mouse_va is None:
+            raise LookupError("Could not locate `bl _CGSMouseStateCreate` in _WSInitialize")
+
+        site2_hits: list[int] = []
+        for i in range(len(ws_insns) - 2):
+            if "_CGXSetStaticCursors" not in ws_insns[i][1]:
+                continue
+            for j in range(i + 1, min(len(ws_insns) - 2, i + 16)):
+                m_pac = re.match(r"paciza\t(x\d+)$", ws_insns[j][1])
+                if m_pac and ws_insns[j + 1][1].startswith(f"stp\t{m_pac.group(1)}, xzr, [x"):
+                    site2_hits.append(ws_insns[j + 2][0])
+                    break
+        if len(site2_hits) != 1:
+            raise LookupError(f"Expected 1 _WSInitialize sCGXEventTap[0] site, found {len(site2_hits)}")
+        site2_va = site2_hits[0]
+        p_s2, foff_s2 = _locate_va(subcaches, site2_va)
+        f_s2 = get_fh(p_s2)
+        f_s2.seek(foff_s2)
+        cur_s2 = struct.unpack("<I", f_s2.read(4))[0]
+        new_s2 = enc_b(site2_va, mouse_va)
+        if cur_s2 != new_s2:
+            if (cur_s2 & 0x9F000000) != 0x90000000:
+                raise AssertionError(f"_WSInitialize site2 @ {site2_va:#x}: unexpected {cur_s2:#010x} (expected adrp)")
+            f_s2.seek(foff_s2)
+            f_s2.write(struct.pack("<I", new_s2))
+        mark_dirty(p_s2, foff_s2, 4)
+        print(f"  [OK] SkyLight _WSInitialize site2  @ {site2_va:#x}: b {mouse_va:#x} ({new_s2:#010x})")
+
+        # Site 3: _WSDisplayRenderSpaceReferenceToScreenTransform — redirect rotation==0 (identity)
+        #         to the built-in 270° (0x10e) matrix: x'=y, y'=1-x (portrait sensor -> landscapeRight).
+        rts_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+            "_WSDisplayRenderSpaceReferenceToScreenTransform",
+            ipsw,
+        )
+        rot270_va = site3_va = None
+        for i in range(len(rts_insns) - 5):
+            if re.match(r"cmp\tw\d+,\s*#0x10e$", rts_insns[i][1]):
+                m_eq = re.match(r"b\.eq\t(0x[0-9a-fA-F]+)$", rts_insns[i + 1][1])
+                if not m_eq:
+                    continue
+                cand_270 = int(m_eq.group(1), 16)
+                for j in range(i + 2, min(len(rts_insns) - 1, i + 8)):
+                    if re.match(r"cmp\tw\d+,\s*#0x5a$", rts_insns[j][1]) and rts_insns[j + 1][1].startswith("b.ne\t"):
+                        rot270_va = cand_270
+                        site3_va = rts_insns[j + 1][0]
+                        break
+                if site3_va is not None:
+                    break
+        if site3_va is None or rot270_va is None:
+            raise LookupError("Could not locate rotation switch in _WSDisplayRenderSpaceReferenceToScreenTransform")
+        p_s3, foff_s3 = _locate_va(subcaches, site3_va)
+        f_s3 = get_fh(p_s3)
+        f_s3.seek(foff_s3)
+        cur_s3 = struct.unpack("<I", f_s3.read(4))[0]
+        new_s3 = enc_b_cond(1, site3_va, rot270_va)  # b.ne rot270_va
+        if cur_s3 != new_s3:
+            if (cur_s3 & 0xFF00001F) != 0x54000001:
+                raise AssertionError(f"ReferenceToScreenTransform site3 @ {site3_va:#x}: unexpected {cur_s3:#010x}")
+            f_s3.seek(foff_s3)
+            f_s3.write(struct.pack("<I", new_s3))
+        mark_dirty(p_s3, foff_s3, 4)
+        print(f"  [OK] SkyLight RefToScreen rot0->270 @ {site3_va:#x}: b.ne {rot270_va:#x} ({new_s3:#010x})")
     finally:
         for fh in handles.values():
             fh.close()

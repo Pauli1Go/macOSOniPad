@@ -13,7 +13,7 @@ TOOLSDIR := ../out/tools
 
 .PHONY: all clean
 
-all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/ipad_ramdiskd $(TOOLSDIR)/da_block_mount
+all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/ipad_ramdiskd $(TOOLSDIR)/da_block_mount
 
 $(OUTDIR) $(TOOLSDIR):
 	mkdir -p $@
@@ -36,6 +36,10 @@ $(OUTDIR)/absentd: absentd.c | $(OUTDIR)
 $(OUTDIR)/set_default_audio: set_default_audio.c | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework CoreAudio -framework CoreFoundation -o $@ $<
 	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/mt_probe: mt_probe.m mt_probe.entitlements | $(OUTDIR)
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
+	codesign -f -s - --timestamp=none --entitlements mt_probe.entitlements $@
 
 $(OUTDIR)/ipad_ramdiskd: ipad_ramdiskd.c ipad_ramdiskd.entitlements | $(OUTDIR)
 	$(IOS_CC) -arch arm64e -isysroot $(IOS_SDK) -miphoneos-version-min=17.0 -O2 -Wall -Wextra \

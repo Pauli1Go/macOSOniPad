@@ -245,9 +245,30 @@ mkdir -p "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" \
          "$TARGET/private/var/root/.ssh" "$TARGET/private/var/db/dslocal/nodes/Default/users" \
          "$TARGET/private/tmp" "$TARGET/Users/admin" "$TARGET/dev"
 
-# Single-volume Data symlink (iPadOS apfs.kext lacks macOS volume-group firmlinks)
+# Single-volume Data layout (iPadOS apfs.kext lacks macOS volume-group firmlinks).
+# IMPORTANT: /System/Volumes/Data MUST be a real directory, NOT a symlink to /!
+# If it is a symlink to /, LaunchServices BindingManager hashes file:///System/Volumes/Data/
+# to the same LinkBinding as file:///, crashing Finder in LinkBinding.mm:150 (_linkedBinding != this).
 rm -rf "$TARGET/System/Volumes/Data"
-ln -sfn / "$TARGET/System/Volumes/Data"
+mkdir -p "$TARGET/System/Volumes/Data"
+for d in Applications Library Users private var etc tmp opt cores home; do
+    if [ -e "$TARGET/$d" ]; then
+        ln -sfn "/$d" "$TARGET/System/Volumes/Data/$d"
+    fi
+done
+for rel in System/Library/Assets System/Library/PreinstalledAssets System/Library/AssetsV2 \
+           System/Library/PreinstalledAssetsV2 System/Library/Caches System/Library/Preferences \
+           System/Library/Speech System/Library/CoreServices/CoreTypes.bundle/Contents/Library \
+           usr/local usr/libexec/cups usr/share/snmp AppleInternal pkg; do
+    if [ -e "$TARGET/$rel" ]; then
+        mkdir -p "$TARGET/System/Volumes/Data/$(dirname "$rel")"
+        ln -sfn "/$rel" "$TARGET/System/Volumes/Data/$rel"
+    fi
+done
+# Remove self-referential /.VolumeIcon.icns -> System/Volumes/Data/.VolumeIcon.icns
+if [ -L "$TARGET/.VolumeIcon.icns" ]; then
+    rm -f "$TARGET/.VolumeIcon.icns"
+fi
 chmod 1777 "$TARGET/private/tmp"
 
 # Stage Cryptex1,AppOS (Safari.app, Web App.app, WebKit/Safari agents)
@@ -456,20 +477,23 @@ if [ -d "$TARGET/System/Volumes/Preboot/Cryptexes/OS/usr/lib" ]; then
     done
 fi
 
-# Pass -virtualonly to WindowServer so WSInitialize skips legacy macOS-only IOHIDSystem,
-# and add HideUntilCheckIn on com.apple.iohideventsystem so NXClickTime does not self-deadlock
-# before IOHIDEventSystemOpen() checks in.
+# Add HideUntilCheckIn on com.apple.iohideventsystem so NXClickTime does not self-deadlock
+# before IOHIDEventSystemOpen() checks in. (Do NOT pass -virtualonly: it skips
+# sCGXEventTap[0] = paciza(sHIDContinuation) in SkyLight._WSInitialize, crashing
+# WindowServer on the first HID event; tools/patch_dsc.py skips legacy IOHIDSystem instead.)
 if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" ]; then
-    if ! grep -q -- '-virtualonly' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"; then
-        sed -i '' 's|<string>-daemon</string>|<string>-daemon</string><string>-virtualonly</string>|' \
+    if grep -q -- '-virtualonly' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"; then
+        sed -i '' 's|<string>-virtualonly</string>||g' \
             "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
     fi
-    awk '
-        /<key>com.apple.iohideventsystem<\/key>/ { in_hid=1; print; next }
-        in_hid && /<dict>/ { print; print "\t\t\t<key>HideUntilCheckIn</key>"; print "\t\t\t<true/>"; in_hid=0; next }
-        { print }
-    ' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" > "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp"
-    mv "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp" "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
+    if ! grep -q 'HideUntilCheckIn' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"; then
+        awk '
+            /<key>com.apple.iohideventsystem<\/key>/ { in_hid=1; print; next }
+            in_hid && /<dict>/ { print; print "\t\t\t<key>HideUntilCheckIn</key>"; print "\t\t\t<true/>"; in_hid=0; next }
+            { print }
+        ' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" > "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp"
+        mv "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp" "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
+    fi
 fi
 
 # Allow kernelmanagerd to load on iPad DT (needed for DriverKit Wi-Fi com.apple.DriverKit-AppleBCMWLAN.dext)
@@ -496,6 +520,33 @@ cat > "$TARGET/Library/Preferences/com.apple.windowserver.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$TARGET/Library/Preferences/com.apple.windowserver.plist"
 chmod 644 "$TARGET/Library/Preferences/com.apple.windowserver.plist"
+
+# Disable broken Display ICC push when iPadOS IOMFB does not advertise IOMFBSupportsICC
+cat > "$TARGET/Library/Preferences/com.apple.coreanimation.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CAEnableDisplayICC</key>
+    <false/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$TARGET/Library/Preferences/com.apple.coreanimation.plist"
+chmod 644 "$TARGET/Library/Preferences/com.apple.coreanimation.plist"
+
+# On case-sensitive internal APFS volumes, macOS daemons sometimes request lowercase .sb profile
+# names (e.g. com.apple.scopedbookmarkagent vs com.apple.ScopedBookmarkAgent.sb). Add symlinks.
+if [ -d "$TARGET/System/Library/Sandbox/Profiles" ]; then
+    for sb in "$TARGET"/System/Library/Sandbox/Profiles/*.sb; do
+        [ -e "$sb" ] || continue
+        base="$(basename "$sb")"
+        low="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+        if [ "$base" != "$low" ] && [ ! -e "$TARGET/System/Library/Sandbox/Profiles/$low" ]; then
+            ln -s "$base" "$TARGET/System/Library/Sandbox/Profiles/$low"
+        fi
+    done
+fi
 
 # Skip SetupAssistant, stage default admin account + auto-login + SSH drop-in
 "$PYTHON" "$REPO/tools/stage_account.py" "$TARGET" \
@@ -550,9 +601,26 @@ chmod 600 "$STAGE_PREFS/com.apple.SetupAssistant.plist"
 if [ -f "$STAGE_PREFS/com.apple.loginwindow.plist" ]; then
     /usr/libexec/PlistBuddy -c "Delete :MiniBuddyLaunch" "$STAGE_PREFS/com.apple.loginwindow.plist" 2>/dev/null || true
 fi
+# Enable macOS native Accessibility Keyboard (AssistiveControlType=2) as the on-screen keyboard
+if [ ! -f "$STAGE_PREFS/com.apple.universalaccess.plist" ]; then
+    cat > "$STAGE_PREFS/com.apple.universalaccess.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>AssistiveControlType</key><integer>2</integer>
+    <key>virtualKeyboardEnabledByAccessibility</key><true/>
+    <key>virtualKeyboardOnOff</key><true/>
+</dict>
+</plist>
+PLIST
+    plutil -convert binary1 "$STAGE_PREFS/com.apple.universalaccess.plist" 2>/dev/null || true
+    maybe_chown 501:20 "$STAGE_PREFS/com.apple.universalaccess.plist"
+    chmod 600 "$STAGE_PREFS/com.apple.universalaccess.plist"
+fi
 # iPadOS kernel kexts publish flat IOCFPlugInTypes paths (e.g. IOHIDFamily.kext/PlugIns/IOHIDLib.plugin),
 # whereas macOS stores kext PlugIns under Contents/PlugIns. Add compatibility symlinks so WindowServer
-# (HSTouchHIDService) and other IOKit CFPlugIn clients resolve them cleanly.
+# (MultitouchHID.plugin) and other IOKit CFPlugIn clients resolve them cleanly.
 for kext in "$TARGET"/System/Library/Extensions/*.kext; do
     if [ -d "$kext/Contents/PlugIns" ] && [ ! -e "$kext/PlugIns" ]; then
         ln -sfn Contents/PlugIns "$kext/PlugIns"
@@ -688,9 +756,9 @@ cat > "$BTM_LD_DIR/com.macosonipad.uartsh.plist" <<'PLIST'
     <key>StandardErrorPath</key>
     <string>/dev/console</string>
     <key>RunAtLoad</key>
-    <true/>
+    <false/>
     <key>KeepAlive</key>
-    <true/>
+    <false/>
 </dict>
 </plist>
 PLIST
@@ -718,6 +786,29 @@ cat > "$BTM_LD_DIR/com.macosonipad.audio.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.audio.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.audio.plist"
+
+# Stage Day-1 touch-mode enabler (MultitouchHID.plugin boots in detection mode 255 until an
+# Admin HID client sets InputDetectionMode=0)
+cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.touch-enable</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>i=0; while [ "$i" -lt 60 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/local/bin/mt_probe --touch-mode 0 2&gt;/dev/null | grep -q "InputDetectionMode=0 -&gt; 1"; then exit 0; fi; i=$((i+1)); sleep 1; done; exit 0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
 
 # Expose /usr/standalone/firmware under /System/Volumes/iSCPreboot/<UUID>/boot/<SHA384(IM4M)>
 # so aidearlyboot finds personalized FUD/Multitouch.img4 via /chosen/boot-objects-path.
@@ -778,9 +869,9 @@ if [ -d "$REPO/keyboard" ]; then
         <string>--return-dismiss=smart</string>
     </array>
     <key>RunAtLoad</key>
-    <true/>
+    <false/>
     <key>KeepAlive</key>
-    <true/>
+    <false/>
 </dict>
 </plist>
 PLIST

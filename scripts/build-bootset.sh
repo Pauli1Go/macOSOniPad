@@ -79,6 +79,7 @@ extras = [
     repo / "out/shims/absentd",
     repo / "out/shims/apfs_boot_util",
     repo / "out/shims/set_default_audio",
+    repo / "out/shims/mt_probe",
 ]
 kb_bin = repo / "out/keyboard/iPadKeyboard.app/Contents/MacOS/iPadKeyboard"
 if kb_bin.is_file():
@@ -98,9 +99,34 @@ if g9g12_dir and Path(g9g12_dir).is_dir():
 if not extra_cdhashes:
     # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01 & .05)
     extra_cdhashes = [
-        bytes.fromhex("d17820fbeecfb20e0e8477dad2ef0ebffe70a598"),
+        bytes.fromhex("82838a1987ec1862448ad5d0cb9cebdf52f0f224"),
         bytes.fromhex("1657f5ab7c909af3ac810c24cf5b848106f408ee"),
     ]
+# Optionally stage & re-sign host Apple CLT debugserver with task_for_pid-allow for remote LLDB
+dbg_src = Path("/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver")
+dbg_ent = repo / "shims/debugserver.entitlements"
+if dbg_src.is_file() and dbg_ent.is_file():
+    import shutil, subprocess
+    dbg_out = repo / "out/tools/debugserver"
+    dbg_out.parent.mkdir(parents=True, exist_ok=True)
+    if not dbg_out.is_file() or dbg_ent.stat().st_mtime > dbg_out.stat().st_mtime:
+        shutil.copy2(dbg_src, dbg_out)
+        subprocess.run(
+            ["/usr/bin/codesign", "-f", "-s", "-", "--timestamp=none", "--entitlements", str(dbg_ent), str(dbg_out)],
+            check=True,
+        )
+    for arch in ("arm64e", "arm64"):
+        res = subprocess.run(
+            ["/usr/bin/codesign", f"--arch={arch}", "-dvvv", str(dbg_out)],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0:
+            for line in (res.stderr + "\n" + res.stdout).splitlines():
+                if line.startswith("CDHash="):
+                    h = bytes.fromhex(line.split("=", 1)[1].strip())
+                    if len(h) == 20 and h not in extra_cdhashes:
+                        extra_cdhashes.append(h)
+                    break
 raw_tc, n_cd = merge_trustcaches(
     tcs,
     extra_binaries=extras,

@@ -1417,6 +1417,37 @@ def patch_audit_and_csrctl_cave(
     if audit_tok_hook_va is None:
         raise LookupError(f"Could not locate audit_token.val[6] write in set_security_token ({set_sec_tok_va:#x})")
 
+    # Resolve proc_pidversion from set_security_token_task_internal (`mov x0, x19; bl proc_pidversion; mov x21, x0`)
+    proc_pidver_va = None
+    for off in range(0, 0x100, 4):
+        w0 = fk.read_u32(set_sec_tok_va + off)
+        w1 = fk.read_u32(set_sec_tok_va + off + 4)
+        w2 = fk.read_u32(set_sec_tok_va + off + 8)
+        if w0 == 0xAA1303E0 and (w1 & 0xFC000000) == 0x94000000 and w2 == 0xAA0003F5:
+            imm26 = w1 & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            proc_pidver_va = (set_sec_tok_va + off + 4) + (imm26 << 2)
+            break
+    if proc_pidver_va is None:
+        raise LookupError(f"Could not locate proc_pidversion call in set_security_token ({set_sec_tok_va:#x})")
+
+    # Resolve proc_find and proc_rele from sys_getpgid (#151): first BL is proc_find, second is proc_rele
+    getpgid_va = sc_map[151]
+    getpgid_bls: list[int] = []
+    for off in range(0, 0x60, 4):
+        w = fk.read_u32(getpgid_va + off)
+        if (w & 0xFC000000) == 0x94000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            getpgid_bls.append((getpgid_va + off) + (imm26 << 2))
+            if len(getpgid_bls) == 2:
+                break
+    if len(getpgid_bls) != 2:
+        raise LookupError(f"Could not locate proc_find/proc_rele in sys_getpgid ({getpgid_va:#x})")
+    proc_find_va, proc_rele_va = getpgid_bls
+
     # 3c. Resolve real kernel Mach port IPC helpers from sys_fileport_makeport (#430) and sys_fileport_makefd (#431)
     fp_makeport_va = sc_map[430]
     fp_makefd_va = sc_map[431]
@@ -1508,8 +1539,9 @@ def patch_audit_and_csrctl_cave(
 
     # Locate exec_handle_port_actions from posix_spawn (#244) to support PSPA_AU_SESSION (type 2)
     pspa = _find_exec_handle_port_actions(fk, sc_map[244])
+    proc_helpers = _find_current_proc_helpers(fk)
 
-    code_budget = 0x2F00
+    code_budget = 0x2FC0
     data_budget = 0x2300
     code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=sc_map[428])
     k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
@@ -1557,6 +1589,12 @@ def patch_audit_and_csrctl_cave(
         "pspa_apply_3": pspa["app_3_va"],
         "pspa_apply_next": pspa["app_next_va"],
         "pspa_apply_err": pspa["app_err_va"],
+        "k_get_threadtask": proc_helpers["get_threadtask_va"],
+        "k_get_bsdtask_info": proc_helpers["get_bsdtask_info_va"],
+        "k_kernel_task_ptr": proc_helpers["kernel_task_ptr_va"],
+        "k_proc_find": proc_find_va,
+        "k_proc_rele": proc_rele_va,
+        "k_proc_pidversion": proc_pidver_va,
     }
     for idx, (cbz_va, miss_va) in enumerate(metacast["sites"]):
         externals[f"metacast_{idx}_found"] = cbz_va + 4
@@ -1617,6 +1655,8 @@ def patch_audit_and_csrctl_cave(
     _retarget_sysent(fk, tbl_va, 255, syms["cave_semget"], 3, 12, "semget")
     _retarget_sysent(fk, tbl_va, 256, syms["cave_semop"], 3, 12, "semop")
     _retarget_sysent(fk, tbl_va, 337, syms["cave_sendfile"], 6, 28, "sendfile")
+    if sc_map.get(293) == sc_map.get(0):
+        _retarget_sysent(fk, tbl_va, 293, syms["cave_identitysvc"], 2, 12, "identitysvc")
 
     # 3. Hook exec_handle_sugid to restore S_ISUID / S_ISGID credential elevation
     sugid_hook = sugid["hook_va"]
@@ -1787,6 +1827,27 @@ def patch_audit_and_csrctl_cave(
         expected_insn=0x71000D1F,  # cmp w8, #3
         note=f"Apply PSPA_AU_SESSION (2) audit session join in exec_handle_port_actions -> {syms['pspa_apply_2_trampoline']:#x}",
     )
+
+    # 15. Resolve AppleSEPKeyStore session keybag handle (-3) via BSM auid (device bag 0 for root/daemons)
+    #     instead of iOS education persona_id (which returns -1 / 0xe00002c2 on macOS).
+    aks_site = _find_aks_session_persona_site(fk)
+    if aks_site is not None:
+        bl_va, bhi_va, reg_r = aks_site
+        csel_insn = 0x1A800000 | (reg_r << 16) | (8 << 12) | (31 << 5) | reg_r  # csel wR, wzr, wR, hi
+        fk.patch_u32(
+            "aks.session_get_auid",
+            bl_va,
+            fk.encode_b(bl_va, syms["aks_get_session_auid"], link=True),
+            expected_insn=fk.read_u32(bl_va),
+            note=f"Use BSM auid instead of persona_id for AKS session handle -3 -> {syms['aks_get_session_auid']:#x}",
+        )
+        fk.patch_u32(
+            "aks.session_fallback_device_bag",
+            bhi_va,
+            csel_insn,
+            expected_insn=fk.read_u32(bhi_va),
+            note=f"Fallback to device keybag (0) when auid is root/unset in AKS session resolver (w{reg_r})",
+        )
 
     return syms
 
@@ -2468,51 +2529,330 @@ def _find_exec_handle_port_actions(fk: FilesetKernel, posix_spawn_va: int) -> di
     raise LookupError(f"Could not locate exec_handle_port_actions from posix_spawn ({posix_spawn_va:#x})")
 
 
-def patch_multitouch_hs_service(fk: FilesetKernel) -> None:
-    """Advertise HSTouchHIDService=true on AppleMultitouchHIDService (0x0D,0x04 & 0x0D,0x20).
+def patch_multitouch_hid_plugin(
+    fk: FilesetKernel,
+    display_uuid: str = "3392590C-5638-DAF1-9E60-A5D6D0203E8F",
+) -> None:
+    """Bind AppleMultitouchHIDService (0x0D,0x04) to macOS MultitouchHID.plugin.
 
-    macOS 27.3 ships an empty MultitouchHID.plugin and instead routes built-in touchscreens
-    and stylus digitizers through /System/Library/HIDPlugins/ServicePlugins/HSTouchHIDService.plugin,
-    which matches AppleMultitouchDevice with `HSTouchHIDService = true`.
-    Replaces the dead iPadOS `IOCFPlugInTypes -> AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin`
-    XML block in-place (preserving exact PRELINK_INFO length) while keeping `HIDServiceSupport = true`.
+    macOS 27.3 ships the 649 KB MultitouchHID.plugin binary inside the dyld shared cache
+    at AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin (its on-disk
+    Contents/MacOS directory is empty only because of DSC extraction). Unlike
+    HSTouchHIDService.plugin — which drops report ID 0x76 (MTParse_PrecisePathPayload)
+    used by iPad Pro K1F19,7 — MultitouchHID.plugin's MTSimpleEmbeddedHIDManager handles
+    parser-type=1 via MultitouchSupport.framework, which natively parses 0x75/0x76/0x77.
+
+    Compacts whitespace inside the 0x0D,0x04 personality in-place (preserving exact
+    PRELINK_INFO length) to also attach `displayUUID`, `DisplayIntegrated`, and `Built-In`
+    so SkyLight's handle_digitizer_added binds the digitizer to the internal display.
+    Leaves the stylus subdevice (0x0D,0x20 / firefly) untouched for now so it cannot
+    compete for the main display digitizer slot.
     """
-    needle_start = b"<key>IOCFPlugInTypes</key>"
-    needle_plugin = b"AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin"
-    needle_end = b"</dict>"
+    import re as _re
+
+    tag = b"<key>AppleMultitouchHIDService (0x0D,0x04)</key>"
+    pos = fk.buf.find(tag)
+    if pos < 0:
+        raise LookupError("Could not locate AppleMultitouchHIDService (0x0D,0x04) in PRELINK_INFO")
+    dict_s = fk.buf.find(b"<dict>", pos, pos + 128)
+    if dict_s < 0:
+        raise LookupError("Could not locate opening <dict> for AppleMultitouchHIDService (0x0D,0x04)")
+    # Walk nested <dict>/<\/dict> tags to find the exact end of this personality dict
+    depth = 0
+    dict_e = -1
+    for m in _re.finditer(rb"</?dict>", fk.buf[dict_s : dict_s + 2048]):
+        depth += 1 if m.group(0) == b"<dict>" else -1
+        if depth == 0:
+            dict_e = dict_s + m.end()
+            break
+    if dict_e < 0:
+        raise LookupError("Could not locate closing </dict> for AppleMultitouchHIDService (0x0D,0x04)")
+
+    orig = bytes(fk.buf[pos:dict_e])
+    uuid_b = display_uuid.encode("ascii")
+    compact = _re.sub(rb">\s+<", b"><", orig)
+
+    old_plugin_block = _re.search(
+        rb"<key>IOCFPlugInTypes</key><dict><key>0516B563-B15B-11DA-96EB-0014519758EF</key>"
+        rb"<string>AppleMultitouchSPI\.kext/PlugIns/MultitouchHID\.plugin</string></dict>",
+        compact,
+    )
+    if not old_plugin_block:
+        raise LookupError("Could not locate IOCFPlugInTypes in AppleMultitouchHIDService (0x0D,0x04)")
+
+    new_plugin_block = (
+        b"<key>Built-In</key><true/>"
+        b"<key>DisplayIntegrated</key><true/>"
+        b"<key>IOCFPlugInTypes</key><dict><key>0516B563-B15B-11DA-96EB-0014519758EF</key>"
+        b"<string>AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin</string></dict>"
+        b"<key>displayUUID</key><string>" + uuid_b + b"</string>"
+    )
+    repl_core = compact[: old_plugin_block.start()] + new_plugin_block + compact[old_plugin_block.end() :]
+    if len(repl_core) > len(orig):
+        raise RuntimeError(
+            f"Replacement 0x0D,0x04 personality ({len(repl_core)}B) exceeds original ({len(orig)}B)"
+        )
+    repl = repl_core + b" " * (len(orig) - len(repl_core))
+    fk.patch_bytes(
+        "iokit.multitouch_hid_plugin",
+        fk.off_to_va(pos),
+        repl,
+        expected=orig,
+        note="Route 0x0D,0x04 touchscreen to MultitouchHID.plugin with displayUUID & DisplayIntegrated",
+    )
+
+
+def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-5638-DAF1-9E60-A5D6D0203E8F") -> None:
+    """Publish IOMFBUUID on the internal disp0 AppleCLCD personality in PRELINK_INFO.
+
+    Internal iPad panels lack an EDID, so iPadOS IOMobileFramebuffer leaves `IOMFBUUID`
+    unset on AppleCLCD. macOS 27.3's HSTouchHIDService follows `service-display` from
+    `multi-touch@0` to `disp0` and calls `IORegistryEntrySearchCFProperty(..., "IOMFBUUID")`;
+    without it, SkyLight's `handle_digitizer_added` logs "no usable displayUUID property"
+    and drops the touchscreen digitizer. Splits `disp0` (with `IOMFBUUID`) from `dispext0`
+    (without `IOMFBUUID`) so external displays never collide, reclaiming the unused
+    Xcode `DTCompiler..DTXcodeBuild` block in-place to preserve PRELINK_INFO length.
+    """
+    import re as _re
+
+    m = _re.search(rb"<string>(com\.apple\.driver\.AppleMobileDispH\w+)</string>", fk.buf)
+    if not m:
+        raise LookupError("Could not locate AppleMobileDispH* bundle ID in PRELINK_INFO")
+    bid = m.group(1)
+    dt_s = fk.buf.find(b"<key>DTCompiler</key>", m.start(), m.start() + 1200)
+    io_s = fk.buf.find(b"<key>IOKitPersonalities</key>", m.start(), m.start() + 2000)
+    end_s = fk.buf.find(b"<key>MinimumOSVersion</key>", io_s, io_s + 2000) if io_s >= 0 else -1
+    if dt_s < 0 or io_s < 0 or end_s < 0:
+        raise LookupError(f"Could not locate IOKitPersonalities span for {bid.decode()}")
+    orig_io = bytes(fk.buf[io_s:end_s])
+    disp0_m = _re.search(rb"<string>(disp0,[^<]+)</string>", orig_io)
+    dispext_m = _re.search(rb"<string>(dispext0,[^<]+)</string>", orig_io)
+    if not disp0_m or not dispext_m:
+        raise LookupError(f"Could not locate disp0/dispext0 IONameMatch in {bid.decode()}")
+    disp0 = disp0_m.group(1)
+    dispext = dispext_m.group(1)
+    uuid_b = display_uuid.encode("ascii")
+
+    split_xml = (
+        b"<key>IOKitPersonalities</key><dict>"
+        b"<key>AppleADBE0-8970X</key><dict>"
+        b"<key>BacklightMatching</key><dict><key>IOPropertyMatch</key><dict><key>backlight-control</key><true/></dict></dict>"
+        b"<key>CFBundleIdentifier</key><string>" + bid + b"</string>"
+        b"<key>IOClass</key><string>AppleCLCD</string>"
+        b"<key>IOMFBUUID</key><string>" + uuid_b + b"</string>"
+        b"<key>IONameMatch</key><string>" + disp0 + b"</string>"
+        b"<key>IOPersonalityPublisher</key><string>" + bid + b"</string>"
+        b"<key>IOProviderClass</key><string>AppleARMIODevice</string>"
+        b"</dict>"
+        b"<key>AppleADBE0-ext</key><dict>"
+        b"<key>CFBundleIdentifier</key><string>" + bid + b"</string>"
+        b"<key>IOClass</key><string>AppleCLCD</string>"
+        b"<key>IONameMatch</key><string>" + dispext + b"</string>"
+        b"<key>IOPersonalityPublisher</key><string>" + bid + b"</string>"
+        b"<key>IOProviderClass</key><string>AppleARMIODevice</string>"
+        b"</dict></dict>\n"
+    )
+    orig_span = bytes(fk.buf[dt_s:end_s])
+    if len(split_xml) > len(orig_span):
+        raise RuntimeError(f"Split {bid.decode()} personality ({len(split_xml)}B) exceeds DT..MinimumOS span ({len(orig_span)}B)")
+    repl = split_xml + b" " * (len(orig_span) - len(split_xml))
+    fk.patch_bytes(
+        "iokit.display_iomfbuuid",
+        fk.off_to_va(dt_s),
+        repl,
+        expected=orig_span,
+        note=f"Set IOMFBUUID={display_uuid} on {disp0.decode()} (split from {dispext.decode()})",
+    )
+
+
+def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
+    """Advertise Consumer Control (0x0C) usage page on AppleM68Buttons.
+
+    iPadOS AppleM68Buttons reports PrimaryUsagePage=0x0B (Telephony), so macOS HID
+    event translation skips it for hardware volume up/down (0x0C/0xE9, 0x0C/0xEA) and
+    power (0x0C/0x30) keys. Patches AppleM68Buttons::getPrimaryUsagePage (vtable PAC
+    diversity 0x7ECA) to return 0x0C (Consumer Control).
+    """
+    entry = fk.entries.get("com.apple.driver.AppleM68Buttons")
+    if entry is None:
+        return
+    text_exec = entry.segments.get("__TEXT_EXEC")
+    data_const = entry.segments.get("__DATA_CONST")
+    if text_exec is None or data_const is None:
+        return
+
+    tx_s, tx_e = text_exec.vmaddr, text_exec.vmaddr + text_exec.vmsize
+    dc_s, dc_e = data_const.vmaddr, data_const.vmaddr + data_const.vmsize
+    hits: list[int] = []
+    for va in range(dc_s, dc_e, 8):
+        q = fk.read_u64(va)
+        if (q >> 63) == 1 and ((q >> 32) & 0xFFFF) == 0x7ECA:
+            tva = fk.base_va + (q & 0x3FFFFFFF)
+            if tx_s <= tva < tx_e:
+                hits.append(tva)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 AppleM68Buttons::getPrimaryUsagePage (div 0x7eca), found {len(hits)}")
+    fn_va = hits[0]
+    w0 = fk.read_u32(fn_va)
+    if w0 == 0xD503245F:  # bti c
+        ldr_va = fn_va + 4
+    else:
+        ldr_va = fn_va
+    w_ldr = fk.read_u32(ldr_va)
+    w_ret = fk.read_u32(ldr_va + 4)
+    # ldr w0, [x0, #imm12*4] (top 10 bits 0b1011100101, Rn=0, Rt=0) followed by ret
+    if (w_ldr & 0xFFC003FF) != 0xB9400000 or w_ret != RET:
+        raise LookupError(
+            f"Unexpected AppleM68Buttons::getPrimaryUsagePage at {fn_va:#x}: {w_ldr:#x} {w_ret:#x}"
+        )
+    fk.patch_u32(
+        "iokit.m68_buttons_consumer_page",
+        ldr_va,
+        0x52800180,  # mov w0, #0xc
+        expected_insn=w_ldr,
+        note="Return HID Consumer Control usage page (0x0C) from AppleM68Buttons::getPrimaryUsagePage",
+    )
+
+
+def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
+    """Mark internal auxiliary AppleEmbeddedAudio personalities private for CoreAudio HAL.
+
+    HALS_IOA2Manager skips IOAudio2Device nodes carrying `<key>is private</key><true/>`.
+    Hides Loopback, debug, reference, and tap devices while keeping Speaker (CS35L91)
+    and Hawking (mic) visible. Compacts whitespace in-place to preserve PRELINK_INFO size.
+    """
+    import re as _re
+
+    aux_names = (
+        b"AppleLoopbackAudio",
+        b"AppleAOPMCALoopbackAudio",
+        b"AppleMaggieDebugAudio",
+        b"AppleReferenceAudio",
+        b"AppleTapAudio",
+        b"AppleVoiceAudio",
+        b"AppleBasebandAudio",
+        b"AppleActuatorAudio",
+    )
+    marker = b"<key>is private</key><true/>"
     patched = 0
-    for tag in (b"AppleMultitouchHIDService (0x0D,0x04)", b"AppleMultitouchHIDService (0x0D,0x20)"):
+    for name in aux_names:
+        tag = b"<key>" + name + b"</key>"
         pos = fk.buf.find(tag)
         if pos < 0:
             continue
-        # Search within the personality dict (next 700 bytes)
-        window_end = min(len(fk.buf), pos + 700)
-        s_off = fk.buf.find(needle_start, pos, window_end)
-        if s_off < 0:
+        end = fk.buf.find(b"</dict>", pos, pos + 1500)
+        if end < 0:
             continue
-        p_off = fk.buf.find(needle_plugin, s_off, window_end)
-        if p_off < 0:
+        end += len(b"</dict>")
+        orig = bytes(fk.buf[pos:end])
+        if b"is private" in orig:
             continue
-        e_off = fk.buf.find(needle_end, p_off, window_end)
-        if e_off < 0:
+        compact = _re.sub(rb">\s+<", b"><", orig)
+        if not compact.endswith(b"</dict>"):
             continue
-        e_off += len(needle_end)
-        orig = bytes(fk.buf[s_off:e_off])
-        repl_core = b"<key>HSTouchHIDService</key>\n\t\t\t\t\t\t<true/>"
+        repl_core = compact[:-7] + marker + b"</dict>"
         if len(repl_core) > len(orig):
-            raise RuntimeError(f"Replacement longer than IOCFPlugInTypes block for {tag!r}")
+            continue
         repl = repl_core + b" " * (len(orig) - len(repl_core))
-        va = fk.off_to_va(s_off)
         fk.patch_bytes(
-            f"iokit.multitouch_hs_service_{patched}",
-            va,
+            f"iokit.audio_private_{name.decode().lower()}",
+            fk.off_to_va(pos),
             repl,
             expected=orig,
-            note=f"Set HSTouchHIDService=true in {tag.decode()} PRELINK_INFO",
+            note=f"Hide auxiliary audio device {name.decode()} from CoreAudio HAL",
         )
         patched += 1
     if patched == 0:
-        raise LookupError("Could not locate AppleMultitouchHIDService (0x0D,0x04 / 0x0D,0x20) in PRELINK_INFO")
+        raise LookupError("Could not locate any auxiliary AppleEmbeddedAudio personalities in PRELINK_INFO")
+
+
+def patch_nvram_block_mac_vars(fk: FilesetKernel) -> None:
+    """Block macOS-only userspace daemon writes to iPad NVRAM common partition.
+
+    Hooks IODTNVRAM::verifyPermission right after the gOFVariablesPerm lookup loop,
+    promoting writes/deletes of default-permission Mac firmware variables to KernelOnly
+    (0x04) so macOS daemons cannot exhaust the small NVRAM partition and prevent sleep
+    ART (`com.apple.System.sep.art`) capture. Reads and kernel_task writes remain allowed.
+    """
+    sep_off = fk.buf.find(b"com.apple.System.sep.art\x00")
+    if sep_off < 0:
+        raise LookupError("Could not locate com.apple.System.sep.art string in kernelcache")
+    sep_rel = fk.off_to_va(sep_off) - fk.base_va
+    pat = struct.pack("<I", sep_rel & 0xFFFFFFFF)
+    entry_off = -1
+    search = fk.buf.find(pat)
+    while search >= 0:
+        if search % 8 == 0:
+            q0 = struct.unpack_from("<Q", fk.buf, search)[0]
+            if (q0 & 0xFFFFFFFF) == (sep_rel & 0xFFFFFFFF) and (q0 >> 51) != 0:
+                q1 = struct.unpack_from("<Q", fk.buf, search + 8)[0]
+                if q1 == 0x4:
+                    entry_off = search
+                    break
+        search = fk.buf.find(pat, search + 4)
+    if entry_off < 0:
+        raise LookupError("Could not locate com.apple.System.sep.art entry in gOFVariablesPerm")
+
+    # Walk backwards by 24-byte gOFVariablesPermEntry records to find the table start
+    def _is_cstr_ptr(q: int) -> bool:
+        if q == 0:
+            return False
+        rel = q & 0x3FFFFFFF
+        if rel >= len(fk.buf):
+            return False
+        end = fk.buf.find(b"\x00", rel, rel + 128)
+        if end <= rel:
+            return False
+        return all(0x20 <= b < 0x7F for b in fk.buf[rel:end])
+
+    tbl_off = entry_off
+    while tbl_off >= 24 and _is_cstr_ptr(struct.unpack_from("<Q", fk.buf, tbl_off - 24)[0]):
+        tbl_off -= 24
+    tbl_va = fk.off_to_va(tbl_off)
+
+    xrefs = fk.find_adrp_add_xrefs(tbl_va)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to gOFVariablesPerm ({tbl_va:#x}), found {len(xrefs)}")
+    xr = xrefs[0]
+    hook_va = None
+    for delta in range(0, 0x40, 4):
+        va = xr + delta
+        if fk.read_u32(va) == 0xF9400698 and fk.read_u32(va + 4) == 0xD538D080:
+            # ldr x24, [x20, #8] ; mrs x0, tpidr_el1
+            hook_va = va
+            break
+    if hook_va is None:
+        raise LookupError(f"Could not locate ldr x24, [x20, #8] hook in IODTNVRAM::verifyPermission near {xr:#x}")
+
+    cave_budget = 0x200
+    cave_va = fk.allocate_exec_cave(cave_budget, align=16, near_va=hook_va)
+    k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    if not (k_exec.vmaddr <= cave_va and cave_va + cave_budget <= k_exec.vmaddr + k_exec.vmsize):
+        raise RuntimeError(f"NVRAM filter cave {cave_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
+
+    asm_src = Path(__file__).resolve().parent.parent / "kernel_caves" / "nvram_filter.S"
+    code, syms, _ = compile_cave(
+        asm_src,
+        code_va=cave_va,
+        data_va=0,
+        externals={"nvram_perm_resume": hook_va + 4},
+    )
+    if len(code) > cave_budget:
+        raise RuntimeError(f"NVRAM filter cave ({len(code):#x}) exceeds budget ({cave_budget:#x})")
+    fk.patch_bytes(
+        "nvram.mac_var_filter_cave",
+        cave_va,
+        code,
+        expected=b"\x00" * len(code),
+        note=f"Install IODTNVRAM Mac-var write filter cave ({len(code)} bytes)",
+    )
+    fk.patch_u32(
+        "nvram.mac_var_filter_hook",
+        hook_va,
+        fk.encode_b(hook_va, syms["nvram_perm_filter"]),
+        expected_insn=0xF9400698,
+        note="Hook IODTNVRAM::verifyPermission to block Mac-only daemon writes",
+    )
 
 
 def patch_amfi_ce_linear_scan(fk: FilesetKernel) -> None:
@@ -2699,6 +3039,170 @@ def patch_bsd_work_interval_allow(fk: FilesetKernel, sc_map: dict[int, int]) -> 
     )
 
 
+def _find_current_proc_helpers(fk: FilesetKernel) -> dict[str, int]:
+    """Locate get_threadtask and get_bsdtask_info from gethostuuid's entitlement preamble."""
+    hw_va = fk.find_cstring(b"hw.uuid\x00", "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(hw_va, "com.apple.kernel")
+    if not xrefs:
+        raise LookupError("Could not locate hw.uuid xref for get_threadtask/get_bsdtask_info")
+    base = xrefs[0]
+    tt_va = None
+    kt_ptr_va = None
+    bt_va = None
+    for off in range(-0x60, 0, 4):
+        va = base + off
+        w = fk.read_u32(va)
+        if tt_va is None and (w & 0xFFFFFFE0) == 0xD538D080:  # mrs x*, tpidr_el1
+            w1 = fk.read_u32(va + 4)
+            if (w1 & 0xFC000000) == 0x94000000:
+                imm26 = w1 & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                tt_va = (va + 4) + (imm26 << 2)
+        elif tt_va is not None and kt_ptr_va is None and (w & 0x9F000000) == 0x90000000:
+            # adrp x8, kernel_task@PAGE ; ldr x8, [x8, #off] ; cmp x0, x8
+            w1 = fk.read_u32(va + 4)
+            w2 = fk.read_u32(va + 8)
+            rd = w & 0x1F
+            if (w1 & 0xFFC00000) == 0xF9400000 and ((w1 >> 5) & 0x1F) == rd and (w2 & 0xFFE0FC1F) == 0xEB00001F:
+                immhi = (w >> 5) & 0x7FFFF
+                immlo = (w >> 29) & 0x3
+                imm = (immhi << 2) | immlo
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = (va & ~0xFFF) + (imm << 12)
+                kt_ptr_va = page + (((w1 >> 10) & 0xFFF) << 3)
+        elif tt_va is not None and bt_va is None and (w & 0xFC000000) == 0x94000000:
+            # First bl after kernel_task b.eq check is get_bsdtask_info(task)
+            prev = fk.read_u32(va - 4)
+            nxt = fk.read_u32(va + 4)
+            if (prev & 0xFF00001F) == 0x54000000 and (nxt & 0xFF00001F) == 0xB4000000:
+                imm26 = w & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                bt_va = va + (imm26 << 2)
+    if tt_va is None or kt_ptr_va is None or bt_va is None:
+        raise LookupError(f"Could not resolve get_threadtask ({tt_va}) / kernel_task ({kt_ptr_va}) / get_bsdtask_info ({bt_va})")
+    return {"get_threadtask_va": tt_va, "kernel_task_ptr_va": kt_ptr_va, "get_bsdtask_info_va": bt_va}
+
+
+def _find_aks_session_persona_site(fk: FilesetKernel) -> tuple[int, int, int] | None:
+    """Locate AppleSEPKeyStore's session keybag (-3) persona_id resolver via 'unexpected session'."""
+    try:
+        s_va = fk.find_cstring(b"unexpected session", "com.apple.driver.AppleSEPKeyStore")
+    except LookupError:
+        return None
+    xrefs = fk.find_adrp_add_xrefs(s_va, "com.apple.driver.AppleSEPKeyStore")
+    if not xrefs:
+        return None
+    xr = xrefs[0]
+    for off in range(-0x140, -0x40, 4):
+        va = xr + off
+        w_bl = fk.read_u32(va)
+        w_mov = fk.read_u32(va + 4)
+        w_sub = fk.read_u32(va + 8)
+        # bl persona_id ; mov xR, x0 (orr xR, xzr, x0 = 0xAA0003E0|R) ; sub w*, w0, #0xa (0x51002800)
+        if (
+            (w_bl & 0xFC000000) == 0x94000000
+            and (w_mov & 0xFFFFFFE0) == 0xAA0003E0
+            and (w_sub & 0xFFFFFFE0) == 0x51002800
+        ):
+            reg_r = w_mov & 0x1F
+            # Find b.hi (cond=8 -> 0x54000008) followed within 12 bytes by mov w0, #0 ; neg w*, wR
+            for d in range(12, 36, 4):
+                wb = fk.read_u32(va + d)
+                if (wb & 0xFF00001F) == 0x54000008:
+                    wn = fk.read_u32(va + d + 8)
+                    # neg wD, wR == sub wD, wzr, wR == 0x4B0003E0 | (R << 16) | D
+                    if (wn & 0xFFFFFFE0) == (0x4B0003E0 | (reg_r << 16)):
+                        return (va, va + d, reg_r)
+    return None
+
+
+def patch_task_role_allow(fk: FilesetKernel) -> None:
+    """Allow task_policy_set(TASK_CATEGORY_POLICY) self-role & TASK_GRAPHICS_SERVER (0x86 -> 0x9e).
+
+    iPadOS kernels reject TASK_CATEGORY_POLICY on current_task() with KERN_INVALID_ARGUMENT (4)
+    and restrict the allowed role bitmask to 0x86 (omitting TASK_CONTROL_APPLICATION=3 and
+    TASK_GRAPHICS_SERVER=4). macOS WindowServer requires TASK_GRAPHICS_SERVER so
+    mach_port_construct(..., MPO_TG_BLOCK_TRACKING) succeeds when creating display sessions.
+    """
+    tseg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    mask_va = None
+    beq_va = None
+    for va in range(tseg.vmaddr, tseg.vmaddr + tseg.vmsize - 4, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFFFFFFE0) == 0x528010C0:  # mov wR, #0x86
+            # Verify cmp w*, #7 immediately precedes the shift+mask test
+            if not any((fk.read_u32(va + d) & 0xFFFFFC1F) == 0x71001C1F for d in range(-28, 0, 4)):
+                continue
+            # Find mrs x*, tpidr_el1 ; ... ; cmp x0, x* ; b.eq reject within -112..0
+            found_mrs = False
+            cand_beq = None
+            for d in range(-112, -16, 4):
+                wi = fk.read_u32(va + d)
+                if (wi & 0xFFFFFFE0) == 0xD538D080:
+                    found_mrs = True
+                elif found_mrs and (wi & 0xFF00001F) == 0x54000000:
+                    prev = fk.read_u32(va + d - 4)
+                    if (prev & 0xFFE0FC1F) == 0xEB00001F:  # cmp x0, xM
+                        cand_beq = va + d
+                        break
+            if cand_beq is not None:
+                if mask_va is not None:
+                    raise LookupError(f"Ambiguous task_policy_set 0x86 role mask ({mask_va:#x}, {va:#x})")
+                mask_va = va
+                beq_va = cand_beq
+
+    if mask_va is None or beq_va is None:
+        raise LookupError("Could not locate task_policy_set TASK_CATEGORY_POLICY role check")
+
+    rd = fk.read_u32(mask_va) & 0x1F
+    fk.patch_u32(
+        "mach.task_policy_allow_self_role",
+        beq_va,
+        NOP,
+        expected_insn=fk.read_u32(beq_va),
+        note="Allow task_policy_set(TASK_CATEGORY_POLICY) on current_task() (fixes WindowServer error 4)",
+    )
+    fk.patch_u32(
+        "mach.task_policy_role_mask",
+        mask_va,
+        0x528013C0 | rd,  # mov wR, #0x9e
+        expected_insn=fk.read_u32(mask_va),
+        note="Widen allowed TASK_CATEGORY_POLICY role mask 0x86 -> 0x9e (CONTROL + GRAPHICS_SERVER)",
+    )
+
+
+def patch_gethostuuid_open(fk: FilesetKernel) -> None:
+    """Bypass iOS-only mac_system_check_info('hw.uuid') sandbox check in gethostuuid.
+
+    macOS XNU allows gethostuuid without a sandbox system-info check; macOS daemons such as
+    apsd run with deny-default profiles lacking system-info for hw.uuid and crash with nil UDID.
+    """
+    hw_va = fk.find_cstring(b"hw.uuid\x00", "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(hw_va, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to hw.uuid in kernel, found {len(xrefs)}")
+    xr = xrefs[0]
+    cbnz_va = None
+    for d in range(8, 24, 4):
+        w0 = fk.read_u32(xr + d)
+        w1 = fk.read_u32(xr + d + 4)
+        if (w0 & 0xFC000000) == 0x94000000 and (w1 & 0xFF00001F) == 0x35000000:
+            cbnz_va = xr + d + 4
+            break
+    if cbnz_va is None:
+        raise LookupError(f"Could not locate mac_system_check_info cbnz after hw.uuid @ {xr:#x}")
+    fk.patch_u32(
+        "bsd.gethostuuid_no_sandbox",
+        cbnz_va,
+        NOP,
+        expected_insn=fk.read_u32(cbnz_va),
+        note="Skip iOS-only mac_system_check_info('hw.uuid') check in gethostuuid (matches macOS)",
+    )
+
+
 def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
@@ -2734,10 +3238,15 @@ def apply_all_kernel_patches(
     patch_bsd_arm64e_preview_abi(fk)
     patch_bsd_iopolicy_darwin_bg(fk, sc_map)
     patch_bsd_work_interval_allow(fk, sc_map)
+    patch_task_role_allow(fk)
+    patch_gethostuuid_open(fk)
     patch_disable_child_panic_on_crash(fk)
     patch_iokit_iosurface_root_name(fk)
     patch_iokit_disable_dext_crash_panic(fk)
-    patch_multitouch_hs_service(fk)
+    patch_multitouch_hid_plugin(fk)
+    patch_display_iomfbuuid(fk)
+    patch_m68_buttons_consumer(fk)
+    patch_audio_hide_aux_devices(fk)
     patch_acm_no_sep_stall(fk)
     patch_watchdog_disable_timeout(fk)
     patch_sandbox_missing_builtin(fk)
@@ -2745,6 +3254,7 @@ def apply_all_kernel_patches(
     patch_vm_global_extended_va(fk)
     patch_nosys_no_sigsys(fk, sc_map)
     patch_audit_and_csrctl_cave(fk, tbl_va, sc_map, Path(cave_src))
+    patch_nvram_block_mac_vars(fk)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
         patch_debug_exception_triage(fk)
 

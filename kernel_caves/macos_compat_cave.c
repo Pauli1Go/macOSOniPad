@@ -55,6 +55,12 @@ extern void *ipc_port_make_send_any(void *port);
 extern uint32_t ipc_port_copyout_send(void *port, void *space);
 extern int ipc_kobject_copyin(void *space, uint32_t name, uint32_t kotype, void **port_out);
 extern void ipc_port_release_send(void *port);
+extern void *k_get_threadtask(void *thread);
+extern void *k_get_bsdtask_info(void *task);
+extern void *k_kernel_task_ptr[];
+extern void *k_proc_find(int pid);
+extern int k_proc_rele(void *proc);
+extern int k_proc_pidversion(void *proc);
 extern void pspa_validate_3(void);
 extern void pspa_validate_next(void);
 extern void pspa_validate_err(void);
@@ -780,7 +786,8 @@ int cave_csrctl(void *p, void *uap, int32_t *retval) {
 
     if (op == 1) {
         if (!u_ptr || u_sz < 4) return EINVAL;
-        uint32_t cfg = 0x0000087fu;
+        /* Include CSR_ALLOW_APPLE_INTERNAL (0x10) so `log config --mode private_data:on` works. */
+        uint32_t cfg = 0x00000fffu;
         int err = copyout(&cfg, u_ptr, sizeof(cfg));
         if (err) return err;
     }
@@ -2147,16 +2154,94 @@ int mac_syscall_handle_quarantine(const void *uap, int32_t *retval) {
         return -1;
     }
     int32_t call = *(const int32_t *)((const char *)uap + 8);
+    uint64_t u_arg = *(const uint64_t *)((const char *)uap + 16);
+    /*
+     * 0xb4: ___qtn_syscall_responsibility_get(pid, &out_pid, &out_flags)
+     *   a[0] = sxtw(pid), a[1] = uint64_t *out_pid, a[2] = uint64_t *out_flags
+     *   Report every process as self-responsible with flags = 0.
+     */
+    if (call == 0xb4) {
+        if (!u_arg) return 14; /* EFAULT */
+        uint64_t a[3];
+        if (copyin(u_arg, a, sizeof(a)) != 0) return 14;
+        uint64_t rpid = a[0];
+        uint64_t zero = 0;
+        if (a[1] && copyout(&rpid, a[1], sizeof(rpid)) != 0) return 14;
+        if (a[2] && copyout(&zero, a[2], sizeof(zero)) != 0) return 14;
+        if (retval) retval[0] = 0;
+        return 0;
+    }
+    /*
+     * 0xb6: ___qtn_syscall_responsibility_get3(in_tok, out_tok, out_flags, ...)
+     *   a[0] = pid (u32), a[1] = pidversion (u32), a[2] = audit_token_t *out_tok,
+     *   a[3] = uint64_t *out_flags (must be zeroed on success; stub stores x2 there).
+     *   tccd rejects ENOENT with "Failed to create attribution chain from message."
+     *   Return the target process's own 32-byte audit_token_t matching
+     *   set_security_token_task_internal so TCC / screencapture work natively.
+     */
+    if (call == 0xb6) {
+        if (!u_arg) return 14; /* EFAULT */
+        uint64_t a[24];
+        if (copyin(u_arg, a, 4 * sizeof(uint64_t)) != 0) return 14;
+        /*
+         * responsibility_get_attribution_for_audittoken also invokes 0xb6, passing
+         * a[2] == NULL and 24 qwords including output length pointers at indices
+         * 3, 6, 8, 12 (&entitlement_len, init 0x4000), 14, and 22.
+         * Zero those lengths and return 0 so tccd constructs a valid attribution
+         * chain without deserializing 16 KB of zeroed "entitlements" (and without
+         * failing on ENOENT).
+         */
+        int is_attr = (a[2] == 0);
+        if (is_attr && copyin(u_arg, a, 24 * sizeof(uint64_t)) != 0) return 14;
+        int pid = (int)(uint32_t)a[0];
+        uint32_t req_pv = (uint32_t)a[1];
+        void *tp = k_proc_find(pid);
+        if (!tp) return 3; /* ESRCH */
+        uint32_t pv = (uint32_t)k_proc_pidversion(tp);
+        if (req_pv != 0 && pv != req_pv) {
+            k_proc_rele(tp);
+            return 3; /* ESRCH */
+        }
+        uint64_t zero = 0;
+        if (is_attr) {
+            k_proc_rele(tp);
+            static const uint8_t len_idx[6] = { 3, 6, 8, 12, 14, 22 };
+            for (int i = 0; i < 6; i++) {
+                uint64_t ptr = a[len_idx[i]];
+                if (ptr && copyout(&zero, ptr, sizeof(zero)) != 0) return 14;
+            }
+            if (retval) retval[0] = 0;
+            return 0;
+        }
+        const uint8_t *cr = (const uint8_t *)proc_ucred(tp);
+        const uint8_t *aia = cr ? *(const uint8_t *const *)(cr + 0x80) : (const uint8_t *)0;
+        uint32_t auid = aia ? *(const uint32_t *)(aia + 0x00) : 0xffffffffu;
+        uint32_t asid = aia ? *(const uint32_t *)(aia + 0x24) : 0u;
+        if (asid == 0) {
+            asid = proc_get_asid_for_token(tp);
+        }
+        uint32_t tok[8];
+        tok[0] = auid;
+        tok[1] = cr ? *(const uint32_t *)(cr + 0x18) : 0u; /* euid */
+        tok[2] = cr ? *(const uint32_t *)(cr + 0x28) : 0u; /* egid */
+        tok[3] = cr ? *(const uint32_t *)(cr + 0x1c) : 0u; /* ruid */
+        tok[4] = cr ? *(const uint32_t *)(cr + 0x68) : 0u; /* rgid */
+        tok[5] = (uint32_t)pid;
+        tok[6] = asid;
+        tok[7] = pv;
+        k_proc_rele(tp);
+        if (a[2] && copyout(tok, a[2], sizeof(tok)) != 0) return 14;
+        if (a[3] && copyout(&zero, a[3], sizeof(zero)) != 0) return 14;
+        if (retval) retval[0] = 0;
+        return 0;
+    }
     /*
      * 0x54 / 0x55: _qtn_proc_init_with_self / _pid (getprocinfo).
      *   Caller pre-zeroes its stack output struct; returning 0 yields a clean
      *   unquarantined qtn_proc_t so iconservicesagent enables quarantine cleanly.
      * 0x50/0x52/0x58: file/path quarantine queries -> ENOENT ("not quarantined").
-     * 0xb4/0xb6: responsibility_get / get3 / get_attribution -> ENOENT so tccd
-     *   cleanly falls back to the caller's own audit token instead of PID[0].
      */
-    if (call == 0x50 || call == 0x52 || call == 0x58 ||
-        call == 0xb4 || call == 0xb6) {
+    if (call == 0x50 || call == 0x52 || call == 0x58) {
         return ENOENT;
     }
     if (retval) retval[0] = 0;
@@ -2182,4 +2267,80 @@ __attribute__((naked)) void mac_syscall_quarantine_trampoline(void) {
         "ldp  x29, x30, [sp], #48\n"
         "ret\n"
     );
+}
+
+/* ============================================================================
+ * Minimal macOS identitysvc (#293) syscall (CONFIG_EXT_RESOLVER).
+ *
+ * Without #293, opendirectoryd tight-loops trying to register/poll external
+ * identity lookups, saturating CPU and flooding logd. KAUTH_EXTLOOKUP_WORKER
+ * blocks interruptibly via bsd_sleep0 until deregistered or signaled.
+ * ============================================================================ */
+static uint32_t g_idsvc_chan;
+static uint32_t g_idsvc_cache_sizes[2]; /* [0]=group_size, [1]=id_size */
+
+int cave_identitysvc(void *p, void *uap, int32_t *retval) {
+    (void)p;
+    const uint64_t *args = (const uint64_t *)uap;
+    uint32_t opcode = (uint32_t)args[0];
+    uint64_t u_msg  = args[1];
+
+    if (opcode == 0u /* KAUTH_EXTLOOKUP_REGISTER */ ||
+        opcode == 1u /* KAUTH_EXTLOOKUP_RESULT */) {
+        if (retval) retval[0] = 0;
+        return 0;
+    }
+    if (opcode == 2u /* KAUTH_EXTLOOKUP_WORKER */) {
+        /* Sleep interruptibly at 0% CPU until deregister or termination signal. */
+        int err = bsd_sleep0(&g_idsvc_chan, PZERO | PCATCH, "kauth_idsvc", 0, (void *)0, (void *)0);
+        if (retval) retval[0] = 0;
+        return err ? err : 4 /* EINTR */;
+    }
+    if (opcode == 4u /* KAUTH_EXTLOOKUP_DEREGISTER */) {
+        bsd_wakeup(&g_idsvc_chan);
+        if (retval) retval[0] = 0;
+        return 0;
+    }
+    if (opcode == 8u /* KAUTH_GET_CACHE_SIZES */) {
+        if (!u_msg) return EFAULT;
+        uint32_t sz[2];
+        sz[0] = g_idsvc_cache_sizes[0] ? g_idsvc_cache_sizes[0] : 512u;
+        sz[1] = g_idsvc_cache_sizes[1] ? g_idsvc_cache_sizes[1] : 1024u;
+        int err = copyout(sz, u_msg, sizeof(sz));
+        if (err) return err;
+        if (retval) retval[0] = 0;
+        return 0;
+    }
+    if (opcode == 16u /* KAUTH_SET_CACHE_SIZES */) {
+        if (!u_msg) return EFAULT;
+        uint32_t sz[2];
+        int err = copyin(u_msg, sz, sizeof(sz));
+        if (err) return err;
+        g_idsvc_cache_sizes[0] = sz[0];
+        g_idsvc_cache_sizes[1] = sz[1];
+        if (retval) retval[0] = 0;
+        return 0;
+    }
+    return EINVAL;
+}
+
+/* ============================================================================
+ * AppleSEPKeyStore session keybag handle (-3) helper.
+ *
+ * Returns the calling process's BSM audit UID (auid) so AKS maps handle -3 to
+ * -auid (matching macOS libaks) instead of iOS persona_id (-1 -> 0xe00002c2).
+ * Returns 0 for root/system daemons (unset auid) so AKS falls back to device bag 0.
+ * ============================================================================ */
+uint32_t aks_get_session_auid(void) {
+    void *thread;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(thread));
+    if (!thread) return 0u;
+    void *task = k_get_threadtask(thread);
+    if (!task || task == k_kernel_task_ptr[0]) return 0u;
+    void *p = k_get_bsdtask_info(task);
+    if (!p) return 0u;
+    uint32_t auid = DEFAULT_AUID;
+    proc_get_audit(p, &auid, (uint32_t *)0, (uint64_t *)0);
+    if (auid == DEFAULT_AUID || auid == 0u) return 0u;
+    return auid;
 }

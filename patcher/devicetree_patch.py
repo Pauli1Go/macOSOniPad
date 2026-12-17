@@ -156,6 +156,40 @@ def patch_devicetree_for_macos(
         '/product/artwork-device-idiom = "mac", partition-style = "macOS", has-round-cornered-mac-display = 1'
     )
 
+    # Populate macOS SoC / CPU topology / DRAM identity so About This Mac,
+    # machdep.cpu.brand_string, and System Information report real hardware values.
+    root_compat = (root.get_prop("compatible").value if root.get_prop("compatible") else b"").lower()
+    prod_model = (root.get_prop("model").value if root.get_prop("model") else b"").rstrip(b"\x00").decode("ascii", "replace")
+    soc_info: tuple[str, int, int, str] | None = None
+    if b"t8027" in root_compat or prod_model.startswith("iPad8,"):
+        is_a12z = prod_model in ("iPad8,9", "iPad8,10", "iPad8,11", "iPad8,12")
+        soc_info = ("Apple A12Z Bionic" if is_a12z else "Apple A12X Bionic", 4, 4, "LPDDR4X")
+    elif b"t8020" in root_compat or prod_model.startswith("iPad11,"):
+        soc_info = ("Apple A12 Bionic", 2, 4, "LPDDR4X")
+    elif b"t8030" in root_compat or prod_model.startswith("iPad12,"):
+        soc_info = ("Apple A13 Bionic", 2, 4, "LPDDR4X")
+    if soc_info is not None:
+        soc_name, p_cores, e_cores, dram_type = soc_info
+        if product.get_prop("product-soc-name") is None:
+            product.set_prop("product-soc-name", soc_name.encode("ascii") + b"\x00")
+        cpus = root.resolve("/cpus")
+        if cpus is not None:
+            if cpus.get_prop("p-core-count") is None:
+                cpus.set_prop("p-core-count", struct.pack("<I", p_cores))
+            if cpus.get_prop("e-core-count") is None:
+                cpus.set_prop("e-core-count", struct.pack("<I", e_cores))
+        chosen_soc = root.resolve("/chosen")
+        if chosen_soc is not None and chosen_soc.get_prop("dram-type") is None:
+            chosen_soc.set_prop("dram-type", dram_type.encode("ascii") + b"\x00")
+        changes.append(f'SoC identity: "{soc_name}" ({p_cores}P/{e_cores}E, {dram_type})')
+
+    # Unlock macOS BrightnessControl (BCAppleBacklightBrtControl -setNits:error:) slider on /backlight.
+    # Use `force-brightness-control` (never `dfr-brightness-control`, which triggers DFR entitlement checks).
+    backlight = root.resolve("/backlight")
+    if backlight is not None:
+        backlight.set_prop("force-brightness-control", struct.pack("<I", 1))
+        changes.append("/backlight/force-brightness-control = 1 (macOS brightness slider)")
+
     # PROLED XDR MacBook Pro (Mac17,11 k114cap / Mac17,12 k116sap) native touchscreen pairing:
     # macOS 27.3 HSTouchHIDService.plugin searches up the IOService plane from AppleMultitouchDevice
     # for `service-display` (<AAPL,phandle> of /arm-io/disp0), reads `IOMFBUUID` from disp0, and

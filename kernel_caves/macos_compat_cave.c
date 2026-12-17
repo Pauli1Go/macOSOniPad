@@ -61,6 +61,7 @@ extern void *k_kernel_task_ptr[];
 extern void *k_proc_find(int pid);
 extern int k_proc_rele(void *proc);
 extern int k_proc_pidversion(void *proc);
+extern int ioacc_configure_power_orig(void *mgr, uint32_t mode);
 extern void pspa_validate_3(void);
 extern void pspa_validate_next(void);
 extern void pspa_validate_err(void);
@@ -2205,10 +2206,25 @@ int mac_syscall_handle_quarantine(const void *uap, int32_t *retval) {
         uint64_t zero = 0;
         if (is_attr) {
             k_proc_rele(tp);
-            static const uint8_t len_idx[6] = { 3, 6, 8, 12, 14, 22 };
-            for (int i = 0; i < 6; i++) {
-                uint64_t ptr = a[len_idx[i]];
+            /* Zero team/entitlement/hosted lengths; populate empty NUL strings (len=1)
+             * for binary_path (a[3]/a[4]) and signing_id (a[8]/a[9]) so callers like
+             * replayd do not pass NULL to +[NSString stringWithUTF8String:]. */
+            static const uint8_t zero_idx[4] = { 6, 12, 14, 22 };
+            for (int i = 0; i < 4; i++) {
+                uint64_t ptr = a[zero_idx[i]];
                 if (ptr && copyout(&zero, ptr, sizeof(zero)) != 0) return 14;
+            }
+            uint64_t one = 1;
+            char nul = '\0';
+            if (a[3] && a[4]) {
+                if (copyout(&nul, a[4], 1) != 0 || copyout(&one, a[3], sizeof(one)) != 0) return 14;
+            } else if (a[3] && copyout(&zero, a[3], sizeof(zero)) != 0) {
+                return 14;
+            }
+            if (a[8] && a[9]) {
+                if (copyout(&nul, a[9], 1) != 0 || copyout(&one, a[8], sizeof(one)) != 0) return 14;
+            } else if (a[8] && copyout(&zero, a[8], sizeof(zero)) != 0) {
+                return 14;
             }
             if (retval) retval[0] = 0;
             return 0;
@@ -2343,4 +2359,34 @@ uint32_t aks_get_session_auid(void) {
     proc_get_audit(p, &auid, (uint32_t *)0, (uint64_t *)0);
     if (auid == DEFAULT_AUID || auid == 0u) return 0u;
     return auid;
+}
+
+/* ============================================================================
+ * IOAccessoryManagerUserClient::extConfigurePower wrapper.
+ *
+ * Port-USB-C@1 (AppleTCControllerType1, IOAccessoryManagerType == 0x4003) stays
+ * stuck in IOPM transition (busy > 0) while wired to a host Mac, so calling
+ * configureAccessoryPower() on it blocks accessoryd forever in uninterruptible
+ * sleep (Us) before it reaches Port-Smart Connector@1 (0x2002 / Magic Keyboard).
+ * Return kIOReturnSuccess (0) for 0x4003 and forward all other managers.
+ * ============================================================================ */
+int ioacc_configure_power_wrap(void *mgr, uint32_t mode) {
+    if (!mgr) return 0;
+    uint64_t vt = *(volatile uint64_t *)mgr;
+    uint64_t vt_ctx = ((uint64_t)mgr & 0x0000ffffffffffffULL) | (0xcda1ULL << 48);
+    __asm__ volatile("autda %0, %1" : "+r"(vt) : "r"(vt_ctx));
+    uint64_t slot = vt + 0x620ULL;
+    uint64_t fn = *(volatile uint64_t *)slot;
+    uint64_t fn_ctx = (slot & 0x0000ffffffffffffULL) | (0xdf7fULL << 48);
+    register uint64_t x0_val __asm__("x0") = (uint64_t)mgr;
+    register uint64_t x16_val __asm__("x16") = fn;
+    register uint64_t x17_val __asm__("x17") = fn_ctx;
+    __asm__ volatile("blraa %1, %2"
+                     : "+r"(x0_val)
+                     : "r"(x16_val), "r"(x17_val)
+                     : "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                       "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                       "x30", "memory");
+    if ((uint32_t)x0_val == 0x4003u) return 0;
+    return ioacc_configure_power_orig(mgr, mode);
 }

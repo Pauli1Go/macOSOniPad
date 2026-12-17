@@ -449,6 +449,31 @@ def patch_bsd_allow_root_rw_remount(fk: FilesetKernel) -> None:
         note=f"Allow MNT_UPDATE ro->rw remount of / (skip MNTK_LOCKED_RDONLY EPERM -> {tgt:#x})",
     )
 
+    # Also stop mount_common() from unconditionally forcing MNT_NOSUID (0x8) on every mount
+    # (TARGET_OS_IPHONE `mp->mnt_flag |= MNT_NOSUID`), so /usr/bin/login (Terminal) and sudo work.
+    # Callers that explicitly pass MNT_NOSUID still retain it (bit 3 stays in the user mask).
+    nosuid_hits = []
+    for nva in range(va, min(ref_va, va + 0x100), 4):
+        w0 = fk.read_u32(nva)
+        w1 = fk.read_u32(nva + 4)
+        # orr wD, wN, #8 (0x321d0000) ; str wD, [xB, #0x70] (0xb9007000)
+        if (w0 & 0xFFFFFC00) == 0x321D0000 and (w1 & 0xFFFFFC00) == 0xB9007000:
+            rd = w0 & 0x1F
+            rn = (w0 >> 5) & 0x1F
+            if (w1 & 0x1F) == rd:
+                nosuid_hits.append((nva, w0, rd, rn))
+    if len(nosuid_hits) != 1:
+        raise LookupError(f"Expected 1 forced MNT_NOSUID in mount_common, got {len(nosuid_hits)}")
+    nva, norig, nrd, nrn = nosuid_hits[0]
+    mov_insn = 0x2A0003E0 | (nrn << 16) | nrd  # mov wD, wN
+    fk.patch_u32(
+        "bsd.mount_allow_suid",
+        nva,
+        mov_insn,
+        expected_insn=norig,
+        note=f"Stop forcing MNT_NOSUID on mounts (orr w{nrd}, w{nrn}, #8 -> mov w{nrd}, w{nrn})",
+    )
+
     # Also bypass the iOS/iPadOS TARGET_OS_IPHONE gate in sys___mount():
     #   if (vp->v_mount->mnt_flag & MNT_ROOTFS) { flags |= MNT_UPDATE; if (!(flags & MNT_RDONLY)) return EPERM; }
     # Pattern: orr wD, wN, #0x10000 ; tbnz wN, #0, <ok> ; mov wX, #1 (EPERM)
@@ -1540,6 +1565,7 @@ def patch_audit_and_csrctl_cave(
     # Locate exec_handle_port_actions from posix_spawn (#244) to support PSPA_AU_SESSION (type 2)
     pspa = _find_exec_handle_port_actions(fk, sc_map[244])
     proc_helpers = _find_current_proc_helpers(fk)
+    ioacc_sites = _find_ioacc_ext_configure_power(fk)
 
     code_budget = 0x2FC0
     data_budget = 0x2300
@@ -1595,6 +1621,7 @@ def patch_audit_and_csrctl_cave(
         "k_proc_find": proc_find_va,
         "k_proc_rele": proc_rele_va,
         "k_proc_pidversion": proc_pidver_va,
+        "ioacc_configure_power_orig": ioacc_sites["orig_va"] if ioacc_sites else 0,
     }
     for idx, (cbz_va, miss_va) in enumerate(metacast["sites"]):
         externals[f"metacast_{idx}_found"] = cbz_va + 4
@@ -1847,6 +1874,15 @@ def patch_audit_and_csrctl_cave(
             csel_insn,
             expected_insn=fk.read_u32(bhi_va),
             note=f"Fallback to device keybag (0) when auid is root/unset in AKS session resolver (w{reg_r})",
+        )
+
+    if ioacc_sites is not None:
+        fk.patch_u32(
+            "ioacc.ext_configure_power_wrap",
+            ioacc_sites["bl_va"],
+            fk.encode_b(ioacc_sites["bl_va"], syms["ioacc_configure_power_wrap"], link=True),
+            expected_insn=ioacc_sites["bl_orig"],
+            note=f"Skip configureAccessoryPower on Port-USB-C@1 (0x4003) -> {syms['ioacc_configure_power_wrap']:#x}",
         )
 
     return syms
@@ -3203,6 +3239,78 @@ def patch_gethostuuid_open(fk: FilesetKernel) -> None:
     )
 
 
+def _find_ioacc_ext_configure_power(fk: FilesetKernel) -> dict[str, int] | None:
+    """Locate `bl IOAccessoryManager::configureAccessoryPower` inside extConfigurePower."""
+    kid = "com.apple.iokit.IOAccessoryManager"
+    if kid not in fk.entries:
+        return None
+    sva = fk.find_cstring(b"extConfigurePower", kid)
+    xrefs = fk.find_adrp_add_xrefs(sva, kid)
+    if len(xrefs) != 1:
+        return None
+    xva = xrefs[0]
+    # Look for `mov x0, x19 ; mov x1, x20 ; bl <configureAccessoryPower>` right after the log block
+    for va in range(xva + 8, xva + 0x40, 4):
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if w0 == 0xAA1303E0 and w1 == 0xAA1403E1 and (w2 & 0xFC000000) == 0x94000000:
+            bl_va = va + 8
+            imm26 = w2 & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            orig_va = bl_va + (imm26 << 2)
+            return {"bl_va": bl_va, "bl_orig": w2, "orig_va": orig_va}
+    return None
+
+
+def patch_bsd_disable_pac_shared_region_id(fk: FilesetKernel) -> None:
+    """Ignore com.apple.pac.shared_region_id so WebContent shares the default dyld shared region."""
+    sva = fk.find_cstring(b"com.apple.pac.shared_region_id\x00", "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(sva, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to com.apple.pac.shared_region_id, got {len(xrefs)}")
+    xva = xrefs[0]
+    # Expect `adrp x2; add x2; bl IOCopyEntitlementForVnode; cbz x0, <default_region>`
+    bl_va = xva + 8
+    w_bl = fk.read_u32(bl_va)
+    w_cbz = fk.read_u32(bl_va + 4)
+    if (w_bl & 0xFC000000) != 0x94000000 or (w_cbz & 0xFF00001F) != 0xB4000000:
+        raise AssertionError(f"Unexpected pac.shared_region_id site @ {xva:#x}: {w_bl:#x} {w_cbz:#x}")
+    fk.patch_u32(
+        "bsd.disable_pac_shared_region_id",
+        bl_va,
+        0xD2800000,  # mov x0, #0
+        expected_insn=w_bl,
+        note="Ignore com.apple.pac.shared_region_id entitlement (WebContent uses default shared region)",
+    )
+
+
+def patch_bsd_disable_jit_fatal_exceptions(fk: FilesetKernel) -> None:
+    """Ignore com.apple.security.fatal-exceptions='jit' so WebContent isn't silently killed without a crash report."""
+    sva = fk.find_cstring(b"com.apple.security.fatal-exceptions\x00", "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(sva, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to com.apple.security.fatal-exceptions, got {len(xrefs)}")
+    xva = xrefs[0]
+    # Expect `bl IOTaskHasEntitlement ; cbz w0, <ret_va>` within +0x20
+    for va in range(xva + 8, xva + 0x24, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if (w0 & 0xFC000000) == 0x94000000 and (w1 & 0xFF00001F) == 0x34000000:
+            imm19 = (w1 >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            ret_va = va + 4 + imm19 * 4
+            fk.patch_u32(
+                "bsd.disable_jit_fatal_exceptions",
+                va + 4,
+                fk.encode_b(va + 4, ret_va),
+                expected_insn=w1,
+                note=f"Skip fatal-exceptions=jit enforcement (-> {ret_va:#x})",
+            )
+            return
+    raise LookupError(f"Could not find cbz after fatal-exceptions check @ {xva:#x}")
+
+
 def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
@@ -3247,6 +3355,8 @@ def apply_all_kernel_patches(
     patch_display_iomfbuuid(fk)
     patch_m68_buttons_consumer(fk)
     patch_audio_hide_aux_devices(fk)
+    patch_bsd_disable_pac_shared_region_id(fk)
+    patch_bsd_disable_jit_fatal_exceptions(fk)
     patch_acm_no_sep_stall(fk)
     patch_watchdog_disable_timeout(fk)
     patch_sandbox_missing_builtin(fk)

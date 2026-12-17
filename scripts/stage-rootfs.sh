@@ -468,14 +468,45 @@ if [ -d "$IPAD_MNT/System/Library/Audio/Tunings" ]; then
     done
 fi
 
-# Expose Cryptex1 OS /usr/lib/*.dylib (e.g. libLaunchServicesSupport.dylib needed by loginwindow) in /usr/lib
-if [ -d "$TARGET/System/Volumes/Preboot/Cryptexes/OS/usr/lib" ]; then
+# Expose Cryptex1 OS /usr/lib/*.dylib and missing framework binaries/metallibs
+# (e.g. libLaunchServicesSupport.dylib needed by loginwindow, PlugInKitDaemon needed by pkd,
+# CoreImage.metallib) because cryptexd is disabled and never overlays Cryptexes/OS onto /.
+if [ -d "$TARGET/System/Volumes/Preboot/Cryptexes/OS" ]; then
+    # Ensure dyld shared cache files are world-readable (0755) so non-root processes with
+    # separate shared_region_id or Cryptexes/App daemons can open them.
+    if [ -d "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" ]; then
+        chmod 755 "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"/dyld_shared_cache_arm64e* 2>/dev/null || true
+    fi
     for dl in "$TARGET/System/Volumes/Preboot/Cryptexes/OS/usr/lib"/*.dylib; do
         [ -e "$dl" ] || continue
         bn="$(basename "$dl")"
         [ -e "$TARGET/usr/lib/$bn" ] || ln -sfn "/System/Cryptexes/OS/usr/lib/$bn" "$TARGET/usr/lib/$bn"
     done
+    while IFS= read -r -d '' cf; do
+        rel="${cf#$TARGET/System/Volumes/Preboot/Cryptexes/OS}"
+        if [ ! -e "$TARGET$rel" ]; then
+            mkdir -p "$(dirname "$TARGET$rel")"
+            ln -sfn "/System/Cryptexes/OS$rel" "$TARGET$rel"
+        fi
+    done < <(find "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/PrivateFrameworks" \
+                  "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks" \
+                  "$TARGET/System/Volumes/Preboot/Cryptexes/OS/usr/lib/objc" \
+                  -maxdepth 4 -type f \
+                  ! -name '*.plist' ! -name '*.strings' ! -name '*.loctable' \
+                  ! -name '*.png' ! -name '*.nib' ! -name '*.car' \
+                  ! -name '*.js' ! -name '*.css' ! -name '*.html' -print0 2>/dev/null)
 fi
+
+# Strip _Cryptex from LaunchAgents/LaunchDaemons (e.g. accountsd -> com.apple.system.app,
+# spindump -> com.apple.system.nextos). With cryptexd disabled, launchd spawns those services
+# without a mapped dyld shared cache (OS_REASON_DYLD: no dyld cache), blocking Music/Contacts/
+# Calendar/etc. on com.apple.accountsd.accountmanager.
+for lp in "$TARGET/System/Library/LaunchAgents/com.apple.accountsd.plist" \
+          "$TARGET/System/Library/LaunchDaemons/com.apple.spindump.plist"; do
+    if [ -f "$lp" ]; then
+        plutil -remove _Cryptex "$lp" >/dev/null 2>&1 || true
+    fi
+done
 
 # Add HideUntilCheckIn on com.apple.iohideventsystem so NXClickTime does not self-deadlock
 # before IOHIDEventSystemOpen() checks in. (Do NOT pass -virtualonly: it skips

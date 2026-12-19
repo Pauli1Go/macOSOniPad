@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.TapToRadarKit.service-access</key>
+	<true/>
+	<key>com.apple.ane.autoPrewiringOptOut.allow</key>
+	<true/>
+	<key>com.apple.ane.memoryUnwiringOptOutAccess.allow</key>
+	<true/>
+	<key>com.apple.camera.iokit-user-access</key>
+	<true/>
+	<key>com.apple.hid.manager.user-access-privileged</key>
+	<true/>
+	<key>com.apple.modelmanager.assertion</key>
+	<true/>
+	<key>com.apple.pearl.iokit-user-access</key>
+	<true/>
+	<key>com.apple.private.applecamerad.client</key>
+	<true/>
+	<key>com.apple.private.avfoundation.metadata-cameras.allow</key>
+	<true/>
+	<key>com.apple.private.cmio.extension.configuration</key>
+	<true/>
+	<key>com.apple.private.exclaves.conclave-host</key>
+	<true/>
+	<key>com.apple.private.tcc.allow</key>
+	<array>
+		<string>kTCCServiceListenEvent</string>
+		<string>kTCCServicePostEvent</string>
+	</array>
+	<key>com.apple.private.tcc.manager.check-by-audit-token</key>
+	<array>
+		<string>kTCCServiceCamera</string>
+	</array>
+	<key>com.apple.security.exception.iokit-user-client-class</key>
+	<array>
+		<string>IOSurfaceRootUserClient</string>
+		<string>RootDomainUserClient</string>
+		<string>AppleH13CamInUserClient</string>
+	</array>
+	<key>com.apple.security.exception.sysctl.read-only</key>
+	<array>
+		<string>kern.stackshot_stats</string>
+		<string>kern.exclaves_status</string>
+		<string>kern.task_conclave</string>
+	</array>
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>com.apple.TapToRadarKit.service</string>
+	</array>
+	<key>com.apple.systemstatus.publisher.domains</key>
+	<array>
+		<string>media</string>
+	</array>
+</dict>
+</plist>

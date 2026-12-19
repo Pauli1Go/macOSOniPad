@@ -43,6 +43,14 @@ wait_mode() {
 }
 
 echo "[1/6] Uploading patched iBSS to pwned DFU..."
+if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -n "${MACVDMTOOL:-}" ] && [ -x "$MACVDMTOOL" ]; then
+    echo "  [*] Enabling USB-C SBU serial mode via $MACVDMTOOL..."
+    if [ "$(id -u)" -eq 0 ]; then
+        "$MACVDMTOOL" serial || echo "  [!] macvdmtool serial returned non-zero (continuing boot)" >&2
+    else
+        sudo -n "$MACVDMTOOL" serial 2>/dev/null || sudo "$MACVDMTOOL" serial || echo "  [!] macvdmtool serial returned non-zero (continuing boot)" >&2
+    fi
+fi
 "$PYTHON" "$SEND_IBSS" "$BD/iBSS.patched.raw" --pwned-timeout 120
 wait_mode Recovery 45
 
@@ -93,6 +101,42 @@ sleep 1
 "$IRECOVERY" -f "$PERSONAL_DIR/sio-${BOOT_BOARD}.img4"
 "$IRECOVERY" -c firmware
 sleep 1
+
+AOP_IM4P="${AOP_IM4P:-$IPAD_FW/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
+if [ "${MACOSONIPAD_LOAD_AOP:-1}" = "1" ] && [ -f "$AOP_IM4P" ]; then
+    echo "  [*] Opt-in: loading personalized AOP firmware ($AOP_IM4P)..."
+    "$IPSW" img4 create --im4p "$AOP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -f "$PERSONAL_DIR/aop-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+fi
+
+ISP_IM4P="${ISP_IM4P:-$IPAD_FW/Firmware/isp_bni/adc-petra-j4x.im4p}"
+if [ "${MACOSONIPAD_LOAD_ISP:-1}" = "1" ] && [ -f "$ISP_IM4P" ]; then
+    echo "  [*] Opt-in: loading personalized ISP firmware ($ISP_IM4P)..."
+    "$IPSW" img4 create --im4p "$ISP_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -f "$PERSONAL_DIR/isp-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+fi
+
+AVE_IM4P="${AVE_IM4P:-$IPAD_FW/Firmware/ave/AppleAVE2FW_H11G.im4p}"
+if [ "${MACOSONIPAD_LOAD_AVE:-1}" = "1" ] && [ -f "$AVE_IM4P" ]; then
+    echo "  [*] Opt-in: loading personalized AVE2 firmware ($AVE_IM4P)..."
+    "$IPSW" img4 create --im4p "$AVE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -f "$PERSONAL_DIR/ave-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+fi
+
+ANE_IM4P="${ANE_IM4P:-$IPAD_FW/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
+if [ "${MACOSONIPAD_LOAD_ANE:-1}" = "1" ] && [ -f "$ANE_IM4P" ]; then
+    echo "  [*] Opt-in: loading personalized ANE firmware ($ANE_IM4P)..."
+    "$IPSW" img4 create --im4p "$ANE_IM4P" --im4m "$APTICKET" --output "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -f "$PERSONAL_DIR/ane-${BOOT_BOARD}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+fi
 
 echo "[5/6] Uploading patched kernelcache.img4 LAST (after firmware uploads overwrite load buffer)..."
 "$IRECOVERY" -f "$BD/kernelcache.img4"

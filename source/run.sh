@@ -1,0 +1,1114 @@
+#!/usr/bin/env bash
+# run.sh - Durable, repeatable one-click controller & guided wizard for macOS on iPad (A12Z / j417).
+#
+# Subcommands:
+#   ./run.sh [wizard]                       Interactive one-click end-to-end guided setup & boot wizard
+#   ./run.sh setup                          Fresh-Mac bootstrap: Homebrew deps, venv, macvdmtool, RP2350 UF2, IPSWs, staging
+#   ./run.sh flash-rp2350                   Guided Waveshare RP2350-USB-A BOOTSEL flashing (.uf2)
+#   ./run.sh fetch-ticket                   Guided per-device Apple TSS APTicket fetch (no extra IPSW download)
+#   ./run.sh dfu-menu                       Build, pre-auth (scoped sudoers), install & launch one-click iPadDFU.app menu extra
+#   ./run.sh rebuild                        Rebuild & strictly verify ramdisk + macOS bootsets
+#   ./run.sh dfu                            Enter clean VDM DFU on Mac DFU port (NO USB probing!)
+#   ./run.sh ibss <bootset>                 Upload verified 22G100 iBSS via RP2350 or direct USB-C & assert iBoot-11881
+#   ./run.sh boot-from-recovery <bootset>   Upload IMG4s + all coprocessor FWs over Mac USB 2.0 + SBU UART + bootx
+#   ./run.sh uart-exec <cmd> [--timeout N]  Run a shell command on live iPad over SBU UART (isolated base64 + watchdog)
+#   ./run.sh uart-shell                     Interactive SBU UART shell (/dev/cu.debug-console)
+#   ./run.sh wifi-join <SSID> [PASS]        Associate iPad en0 via CoreWLAN over UART, obtain DHCP IP, & install SSH pubkey
+#   ./run.sh ramdisk                        Guided end-to-end ramdisk boot (DFU -> RP2350 -> Mac USB)
+#   ./run.sh install [--existing-dev DEV]   Install macOS 27.3 + keyboard overlay via ipad_ramdiskd & rebuild
+#   ./run.sh macos                          Guided end-to-end native macOS 27.3 boot (DFU -> RP2350 -> Mac USB)
+#   ./run.sh all                            Full end-to-end fresh-Mac pipeline (wizard)
+#
+# Non-interactive flags:
+#   --uart-secs N    Capture SBU UART for N seconds after bootx (default: 25 ramdisk, 45 macos)
+#   --sudo-pass PW   Optional sudo password (or export SUDO_PASS / standard interactive sudo)
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")" && pwd)"
+
+reload_config() {
+    if [ -f "$REPO/config.env" ]; then
+        # shellcheck disable=SC1091
+        source "$REPO/config.env"
+    else
+        # shellcheck disable=SC1091
+        source "$REPO/config.env.example"
+    fi
+    MACVDMTOOL="$REPO/out/tools/macvdmtool"
+    SEND_IBSS="${SEND_IBSS:-$REPO/tools/send_ibss.py}"
+    LOG_DIR="$SCRATCH_DIR/logs"
+    mkdir -p "$LOG_DIR" "$PERSONAL_DIR"
+}
+
+EXPECTED_J417_IBSS_SHA256="c5929850344b8bee222894572223837dad95201c47343168a8844f515467a1f2"
+RP2350_UF2="$REPO/out/rp2350/usbliter8.waveshare_rp2350_usb_a.pt264.vdm.uf2"
+
+# Initial load (bootstrap-safe even before .venv exists)
+if [ -x "$REPO/.venv/bin/python" ]; then
+    reload_config
+else
+    PYTHON="$(command -v python3 || echo /usr/bin/python3)"
+    export PYTHON
+    reload_config
+fi
+
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+info() { printf '[macOSOniPad] %s\n' "$*"; }
+warn() { printf '[macOSOniPad] WARNING: %s\n' "$*" >&2; }
+
+banner() {
+    printf '\n====================================================================\n'
+    printf '  %s\n' "$*"
+    printf '====================================================================\n\n'
+}
+
+pause_enter() {
+    local msg="${1:-Press ENTER to continue...}"
+    printf '\n%s ' "$msg"
+    read -r _
+}
+
+ask_yes_no() {
+    local prompt="$1" default="${2:-Y}" ans
+    if [ "$default" = "Y" ]; then
+        printf '%s [Y/n]: ' "$prompt"
+    else
+        printf '%s [y/N]: ' "$prompt"
+    fi
+    read -r ans
+    ans="${ans:-$default}"
+    case "$ans" in
+        [Yy]|[Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+set_config_var() {
+    local key="$1" val="$2"
+    [ -f "$REPO/config.env" ] || cp "$REPO/config.env.example" "$REPO/config.env"
+    python3 - "$REPO/config.env" "$key" "$val" <<'PY'
+import re, sys
+from pathlib import Path
+
+cfg_path, key, val = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+text = cfg_path.read_text(encoding="utf-8")
+escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+line = f'export {key}="{escaped}"' if key.startswith("MACOSONIPAD_") else f'{key}="{escaped}"'
+pat = re.compile(rf'^(?:export\s+)?{re.escape(key)}=.*$', re.M)
+if pat.search(text):
+    text = pat.sub(lambda _m: line, text, count=1)
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += line + "\n"
+cfg_path.write_text(text, encoding="utf-8")
+PY
+}
+
+detect_kdk_root() {
+    if [ -n "${MACOSONIPAD_KDK_ROOT:-}" ] && [ -d "${MACOSONIPAD_KDK_ROOT}/Extensions" ]; then
+        printf '%s\n' "$MACOSONIPAD_KDK_ROOT"
+        return 0
+    fi
+    local cand
+    for cand in \
+        "$SCRATCH_DIR/kdk_${MAC_BUILD:-26C62}/KDK.pkg/Payload/System/Library" \
+        /Library/Developer/KDKs/KDK_*"${MAC_BUILD:-26C62}"*.kdk/System/Library; do
+        if [ -d "$cand/Extensions" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_sudo() {
+    if [ -n "${SUDO_PASS:-}" ]; then
+        printf '%s\n' "$SUDO_PASS" | sudo -S "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+query_iboot_version() {
+    local out
+    out="$( (printf 'getenv build-version\n'; sleep 1; printf '/exit\n') | "$IRECOVERY" -s 2>/dev/null || true )"
+    printf '%s\n' "$out" | grep -Eo '(iBoot|mBoot)-[0-9.]+' | head -n 1 || true
+}
+
+wait_recovery() {
+    local secs="${1:-45}" i=0 m=""
+    while [ "$i" -lt "$secs" ]; do
+        m="$("$IRECOVERY" -q 2>/dev/null | sed -n 's/^MODE: *//p' | head -1 || true)"
+        if [ "$m" = "Recovery" ]; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+assert_iboot_11881() {
+    local ver
+    ver="$(query_iboot_version)"
+    info "Detected bootloader build-version: ${ver:-<none>}"
+    if [[ "$ver" != iBoot-11881* ]]; then
+        die "Expected patched iBoot-11881 (22G100) in Recovery, got '${ver:-none}'. Refusing to continue (device fell back to stock on-disk mBoot or wrong stage!)."
+    fi
+}
+
+verify_bootset() {
+    local set="$1"
+    local bd="$REPO/out/boot/$set"
+    [ -d "$bd" ] || die "Bootset directory missing: $bd"
+
+    for f in iBSS.patched.raw iBEC.img4 devicetree.img4 trustcache.img4 kernelcache.img4; do
+        [ -s "$bd/$f" ] || die "Missing or empty $bd/$f"
+    done
+
+    if [ "$BOARD" = "j417" ]; then
+        local sha
+        sha="$(shasum -a 256 "$bd/iBSS.patched.raw" | awk '{print $1}')"
+        [ "$sha" = "$EXPECTED_J417_IBSS_SHA256" ] || \
+            die "$set iBSS.patched.raw SHA-256 mismatch: got $sha, expected $EXPECTED_J417_IBSS_SHA256 (verified 22G100 EKEY-only iBSS)"
+    fi
+
+    # Verify kernelcache.img4 uses iBoot-11881-compatible LZFSE (bvx2) without incompatible PAYP
+    "$PYTHON" - "$bd/kernelcache.img4" <<'PY' || die "$set kernelcache.img4 is not valid iBoot-11881 lzfse_iboot!"
+import sys
+data = open(sys.argv[1], "rb").read()
+assert b"rkrn" in data[:64] and b"bvx2" in data[:128]
+assert b"PAYP" not in data[:1024]
+PY
+
+    local kc_sz
+    kc_sz="$(stat -f%z "$bd/kernelcache.img4")"
+    [ $((kc_sz % 64)) -ne 0 ] || die "$set kernelcache.img4 size ($kc_sz) is a multiple of 64!"
+
+    info "Verified $set: iBSS=22G100 OK, lzfse_iboot OK, kernelcache=${kc_sz}B (mod64=$((kc_sz % 64)))"
+}
+
+check_host_prereqs() {
+    if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
+        warn "This project requires a Mac with Apple silicon (detected: $(uname -s)/$(uname -m))."
+    fi
+    if ! xcode-select -p >/dev/null 2>&1; then
+        info "Xcode Command Line Tools are required. Launching Apple's installer..."
+        xcode-select --install || true
+        die "Finish installing Xcode Command Line Tools, then re-run ./start.sh."
+    fi
+    if ! command -v brew >/dev/null 2>&1; then
+        warn "Homebrew was not found on PATH."
+        printf 'Install Homebrew first from https://brew.sh :\n'
+        printf '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n\n'
+        if ! ask_yes_no "Continue anyway (assuming ipsw/irecovery/iproxy/libusb/cmake/ninja/lzfse are installed)?" "N"; then
+            exit 1
+        fi
+    fi
+}
+
+cmd_setup() {
+    info "Bootstrapping macOSOniPad for a self-contained macOS environment..."
+    check_host_prereqs
+
+    # 1. Config file
+    if [ ! -f "$REPO/config.env" ]; then
+        cp "$REPO/config.env.example" "$REPO/config.env"
+        info "Created $REPO/config.env from config.env.example"
+    fi
+
+    # 2. Homebrew CLI dependencies
+    if command -v brew >/dev/null 2>&1; then
+        local need_brew=()
+        command -v ipsw >/dev/null 2>&1 || need_brew+=(blacktop/tap/ipsw)
+        command -v irecovery >/dev/null 2>&1 || need_brew+=(libirecovery)
+        command -v iproxy >/dev/null 2>&1 || need_brew+=(libimobiledevice)
+        brew list libusb >/dev/null 2>&1 || need_brew+=(libusb)
+        command -v cmake >/dev/null 2>&1 || need_brew+=(cmake)
+        command -v ninja >/dev/null 2>&1 || need_brew+=(ninja)
+        command -v picotool >/dev/null 2>&1 || need_brew+=(picotool)
+        command -v lzfse >/dev/null 2>&1 || need_brew+=(lzfse)
+        if [ "${#need_brew[@]}" -gt 0 ]; then
+            info "Installing missing Homebrew packages: ${need_brew[*]}"
+            brew install "${need_brew[@]}"
+        fi
+    else
+        info "WARNING: Homebrew not found — assuming ipsw/irecovery/iproxy/libusb/cmake/ninja are already on PATH."
+    fi
+
+    # 3. Python virtualenv
+    if [ ! -x "$REPO/.venv/bin/python" ]; then
+        info "Creating Python virtualenv at $REPO/.venv..."
+        python3 -m venv "$REPO/.venv"
+    fi
+    "$REPO/.venv/bin/pip" install -q --upgrade pip
+    "$REPO/.venv/bin/pip" install -q -r "$REPO/requirements.txt"
+
+    # Re-source config.env now that .venv/bin/python and Homebrew tools exist
+    unset PYTHON
+    reload_config
+    mkdir -p "$SCRATCH_DIR/ipsw" "$SCRATCH_DIR/src" "$LOG_DIR" "$PERSONAL_DIR" "$REPO/out/tools"
+
+    # 4. Build macvdmtool if missing
+    if [ ! -x "$MACVDMTOOL" ]; then
+        local vdm_src="$SCRATCH_DIR/src/macvdmtool"
+        if [ ! -d "$vdm_src/.git" ]; then
+            info "Cloning AsahiLinux/macvdmtool into $vdm_src..."
+            git clone --depth 1 https://github.com/AsahiLinux/macvdmtool.git "$vdm_src"
+        fi
+        info "Building macvdmtool..."
+        make -C "$vdm_src"
+        cp "$vdm_src/macvdmtool" "$MACVDMTOOL"
+    fi
+
+    # 5. Build RP2350 passthrough UF2 if missing
+    if [ ! -s "$RP2350_UF2" ]; then
+        info "Building RP2350 usbliter8-t8027 passthrough firmware (.uf2)..."
+        "$REPO/scripts/build-rp2350.sh"
+    fi
+
+    # 6. Auto-download iPadOS + macOS IPSWs (resumable curl) if missing
+    if [ ! -s "$IPAD_IPSW" ]; then
+        info "Downloading iPadOS IPSW ($IPAD_BUILD) -> $IPAD_IPSW..."
+        curl -fL -C - --progress-bar "$IPAD_IPSW_URL" -o "$IPAD_IPSW"
+    fi
+    if [ ! -s "$MAC_IPSW" ]; then
+        info "Downloading macOS IPSW ($MAC_BUILD) -> $MAC_IPSW..."
+        curl -fL -C - --progress-bar "$MAC_IPSW_URL" -o "$MAC_IPSW"
+    fi
+
+    # 7. Extract firmware + 22G100 iBoot-11881 iBSS/iBEC
+    info "Extracting firmware components and proven 22G100 iBoot-11881..."
+    "$REPO/scripts/fetch-firmware.sh"
+
+    # 8. Build shims + native iPadKeyboard.app
+    info "Building arm64e shims & native iPadKeyboard.app..."
+    make -C "$REPO/shims" all
+    if [ -f "$REPO/keyboard/Makefile" ] && [ ! -d "$REPO/out/keyboard/iPadKeyboard.app" ]; then
+        make -C "$REPO/keyboard" all
+    fi
+
+    # 9. Stage macOS rootfs tar if missing
+    local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
+    if [ ! -s "$base_tar" ]; then
+        info "Staging macOS $MAC_BUILD rootfs archive -> $base_tar (requires sudo to preserve exact daemon ownership)..."
+        run_sudo "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+    fi
+
+    info "Bootstrap complete! Next: flash RP2350 (./run.sh flash-rp2350), fetch APTicket (./run.sh fetch-ticket), and rebuild (./run.sh rebuild)."
+}
+
+cmd_flash_rp2350() {
+    banner "Flash Waveshare RP2350-USB-A Dongle"
+
+    if [ ! -s "$RP2350_UF2" ]; then
+        info "RP2350 firmware (.uf2) not built yet — building it now..."
+        "$REPO/scripts/build-rp2350.sh"
+    fi
+
+    printf 'Firmware ready: %s\n\n' "$RP2350_UF2"
+    printf 'How to put your Waveshare RP2350-USB-A into BOOTSEL flashing mode:\n'
+    printf '  1. UNPLUG the RP2350 from your Mac (and make sure nothing is plugged into its USB-A port).\n'
+    printf '  2. Press and HOLD the tiny "BOOT" button on the RP2350 board.\n'
+    printf '  3. While still holding "BOOT", PLUG the RP2350 into any USB port on your Mac.\n'
+    printf '  4. Wait 1 second, then RELEASE the "BOOT" button.\n'
+    printf '     (A removable drive named "RP2350" will appear on your Mac.)\n'
+
+    while true; do
+        pause_enter "Press ENTER once the RP2350 is plugged in (BOOTSEL mode), or type Ctrl-C to abort..."
+
+        local vol=""
+        local i=0
+        info "Looking for RP2350 in BOOTSEL mode..."
+        while [ "$i" -lt 15 ]; do
+            for cand in /Volumes/RP2350 /Volumes/RPI-RP2; do
+                if [ -d "$cand" ]; then
+                    vol="$cand"
+                    break 2
+                fi
+            done
+            if command -v picotool >/dev/null 2>&1 && picotool info >/dev/null 2>&1; then
+                vol="PICOTOOL"
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+
+        if [ "$vol" = "PICOTOOL" ]; then
+            info "Detected RP2350 via picotool — flashing UF2..."
+            picotool load -f -x "$RP2350_UF2"
+            break
+        elif [ -n "$vol" ]; then
+            info "Detected BOOTSEL drive at $vol — copying UF2..."
+            cp "$RP2350_UF2" "$vol/"
+            sync
+            sleep 2
+            break
+        else
+            warn "Did not detect /Volumes/RP2350 (or BOOTSEL device via picotool)."
+            printf 'Tip: Make sure you hold BOOT *before* plugging the RP2350 into your Mac.\n'
+            if ! ask_yes_no "Try detecting the RP2350 again?" "Y"; then
+                return 1
+            fi
+        fi
+    done
+
+    printf '\n[+] RP2350 flashed! Watch its onboard LED:\n'
+    printf '    - Within ~2 seconds it should reboot and show a steady ORANGE LED.\n'
+    printf '    - Steady ORANGE means it is armed and ready to exploit an iPad in DFU.\n'
+    printf '    - You only need to flash the RP2350 once (you can keep it plugged into a Mac USB port).\n'
+}
+
+cmd_fetch_ticket() {
+    banner "Fetch Device-Specific Apple APTicket (TSS)"
+
+    if [ -s "$APTICKET" ]; then
+        info "APTicket already present at $APTICKET — skipping fetch."
+        return 0
+    fi
+
+    printf 'Each iPad needs its own Apple-signed APTicket (tied to your iPad ECID).\n'
+    printf 'This fetches a small manifest (~100 KB) directly from Apple TSS — no extra IPSW download.\n\n'
+    printf 'Steps:\n'
+    printf '  1. Connect your iPad directly to your Mac DFU USB-C port with the USB-C <-> USB-C cable.\n'
+    printf '     (On MacBook Pro: left-rear port closest to the hinge/MagSafe;\n'
+    printf '      on MacBook Air: port closest to the hinge; on Mac Studio/Mini: port closest to Ethernet.)\n'
+    printf '  2. Unlock your iPad (or leave it in Recovery/DFU) — we will put it into DFU automatically.\n'
+
+    while true; do
+        pause_enter "Press ENTER once the iPad is plugged directly into your Mac DFU port..."
+
+        local mode
+        mode="$("$IRECOVERY" -q 2>/dev/null | sed -n 's/^MODE: *//p' | head -1 || true)"
+        if [ "$mode" != "DFU" ] && [ "$mode" != "Recovery" ]; then
+            info "Putting iPad into DFU via macvdmtool..."
+            if ! run_sudo "$MACVDMTOOL" dfu; then
+                warn "macvdmtool dfu failed. Check that you are using the Mac's DFU USB-C port and a data-capable USB-C cable."
+                if ! ask_yes_no "Retry?" "Y"; then
+                    return 1
+                fi
+                continue
+            fi
+            sleep 3
+        fi
+
+        info "Querying iPad ECID/nonce and requesting Apple TSS ticket..."
+        if "$REPO/scripts/make-ticket.sh" fetch && [ -s "$APTICKET" ]; then
+            info "APTicket saved to $APTICKET!"
+            printf '\nNote: Because we queried DFU directly from your Mac to fetch the ticket,\n'
+            printf 'the next step will cleanly re-enter DFU before using the RP2350.\n'
+            return 0
+        fi
+
+        warn "Failed to fetch APTicket. Make sure your Mac is online and the iPad is detected in DFU/Recovery."
+        if ! ask_yes_no "Retry fetching APTicket?" "Y"; then
+            return 1
+        fi
+    done
+}
+
+cmd_rebuild() {
+    info "Rebuilding ramdisk27.3-${BOARD} and macos27.3-${BOARD}..."
+    "$REPO/scripts/build-ramdisk.sh" "ramdisk27.3-${BOARD}"
+    "$REPO/scripts/build-bootset.sh" "macos27.3-${BOARD}"
+    verify_bootset "ramdisk27.3-${BOARD}"
+    verify_bootset "macos27.3-${BOARD}"
+    "$PYTHON" -m patcher.verify_static
+    info "All bootsets built and strictly verified."
+}
+
+cmd_dfu() {
+    [ -x "$MACVDMTOOL" ] || die "Missing $MACVDMTOOL — run ./run.sh setup first."
+    info "Triggering clean USB-PD VDM DFU on Mac DFU port (zero USB probing afterwards)..."
+    local out
+    out="$(run_sudo "$MACVDMTOOL" dfu 2>&1)" || { printf '%s\n' "$out" >&2; die "macvdmtool dfu failed"; }
+    printf '%s\n' "$out"
+    if printf '%s\n' "$out" | grep -q "No connection detected"; then
+        die "No iPad detected on Mac DFU port. Reseat USB-C cable (or force-restart iPad: VolUp, VolDown, hold Power)."
+    fi
+    if ! printf '%s\n' "$out" | grep -q "Rebooting target into DFU mode... OK"; then
+        die "macvdmtool did not confirm DFU reboot."
+    fi
+    # CRITICAL RULE: NEVER run `irecovery -q` or open the USB DFU device on the Mac here!
+    # Any USB control transfer on the Mac alters SecureROM's heap layout before RP2350 sees it.
+    info "Clean VDM DFU active! Move iPad straight to the freshly power-cycled RP2350 USB-A port."
+}
+
+cmd_ibss() {
+    local set="${1:?usage: ./run.sh ibss <bootset>}"
+    local bd="$REPO/out/boot/$set"
+    verify_bootset "$set"
+    [ -f "$SEND_IBSS" ] || die "Missing $SEND_IBSS"
+
+    info "Uploading verified 22G100 iBSS ($set) to PWND DFU (works on RP2350 or direct Mac USB-C!)..."
+    "$PYTHON" "$SEND_IBSS" "$bd/iBSS.patched.raw" --pwned-timeout 120
+    info "Waiting for iBoot-11881 Recovery mode..."
+    wait_recovery 45 || die "Timed out waiting for Recovery mode after iBSS upload."
+    sleep 1
+    assert_iboot_11881
+    info "SUCCESS: Patched 22G100 iBoot-11881 is live!"
+}
+
+cmd_boot_from_recovery() {
+    local set="${1:?usage: ./run.sh boot-from-recovery <bootset> [--uart-secs N] [--single-user]}"
+    shift
+    local uart_secs=25
+    local single_user=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --uart-secs) uart_secs="${2:?--uart-secs requires integer}"; shift 2 ;;
+            --single-user|-s) single_user=1; shift ;;
+            *) die "Unknown option: $1" ;;
+        esac
+    done
+
+    local bd="$REPO/out/boot/$set"
+    verify_bootset "$set"
+
+    local ibec_img="$bd/iBEC.img4"
+    local bootargs_file="$bd/BOOTARGS.txt"
+    if [ "$single_user" -eq 1 ]; then
+        [ -s "$bd/iBEC-single.img4" ] || die "Missing $bd/iBEC-single.img4 — rebuild bootset first."
+        ibec_img="$bd/iBEC-single.img4"
+        bootargs_file="$bd/BOOTARGS-single.txt"
+    fi
+
+    info "Verifying iPad is in patched iBoot-11881 Recovery on direct Mac USB..."
+    wait_recovery 15 || die "iPad not detected in Recovery mode on Mac USB."
+    assert_iboot_11881
+
+    if [ "${MACOSONIPAD_AUTO_SERIAL:-1}" = "1" ] && [ -x "$MACVDMTOOL" ]; then
+        info "Enabling USB-C SBU UART serial console (/dev/cu.debug-console)..."
+        run_sudo "$MACVDMTOOL" serial || warn "macvdmtool serial returned non-zero (continuing boot)"
+    fi
+
+    info "[1/6] Chainloading patched 22G100 iBEC with boot-args ($(cat "$bootargs_file"))..."
+    "$IRECOVERY" -f "$ibec_img"
+    "$IRECOVERY" -c go
+    sleep 3
+    wait_recovery 45 || die "Timed out waiting for iBEC Recovery mode after 'go'."
+    assert_iboot_11881
+
+    info "[2/6] Loading DeviceTree + TrustCache..."
+    "$IRECOVERY" -f "$bd/devicetree.img4"
+    "$IRECOVERY" -c devicetree
+    "$IRECOVERY" -f "$bd/trustcache.img4"
+    "$IRECOVERY" -c firmware
+
+    if [ -f "$bd/ramdisk.img4" ]; then
+        info "[3/6] Loading RestoreRamDisk ($(du -h "$bd/ramdisk.img4" | awk '{print $1}')) at full USB 2.0 speed..."
+        "$IRECOVERY" -f "$bd/ramdisk.img4"
+        "$IRECOVERY" -c ramdisk
+    else
+        info "[3/6] No ramdisk (direct APFS root boot)."
+    fi
+
+    info "[4/6] Loading personalized coprocessor firmwares (GPU, SIO, AOP, ISP, AVE2, ANE)..."
+    local ib="${IPAD_BUILD:-24C69}"
+    local ipad_fw="$SCRATCH_DIR/fw/ipad_${ib}/${ib}__iPad8,9_10_11_12"
+    local boot_board gfx_im4p sio_im4p
+    boot_board="$(sed -n '1p' "$bd/BOARD.txt")"
+    gfx_im4p="$(sed -n '2p' "$bd/BOARD.txt")"
+    sio_im4p="$(sed -n '3p' "$bd/BOARD.txt")"
+    "$IPSW" img4 create --im4p "$gfx_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/gfx-${boot_board}.img4" >/dev/null
+    "$IPSW" img4 create --im4p "$sio_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/sio-${boot_board}.img4" >/dev/null
+    "$IRECOVERY" -f "$PERSONAL_DIR/gfx-${boot_board}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+    "$IRECOVERY" -f "$PERSONAL_DIR/sio-${boot_board}.img4"
+    "$IRECOVERY" -c firmware
+    sleep 1
+
+    local aop_im4p="${AOP_IM4P:-$ipad_fw/Firmware/AOP/aopfw-ipad8baop.RELEASE.im4p}"
+    if [ "${MACOSONIPAD_LOAD_AOP:-1}" = "1" ] && [ -f "$aop_im4p" ]; then
+        info "  Loading AOP firmware..."
+        "$IPSW" img4 create --im4p "$aop_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/aop-${boot_board}.img4" >/dev/null
+        "$IRECOVERY" -f "$PERSONAL_DIR/aop-${boot_board}.img4"
+        "$IRECOVERY" -c firmware
+        sleep 1
+    fi
+
+    local isp_im4p="${ISP_IM4P:-$ipad_fw/Firmware/isp_bni/adc-petra-j4x.im4p}"
+    if [ "${MACOSONIPAD_LOAD_ISP:-1}" = "1" ] && [ -f "$isp_im4p" ]; then
+        info "  Loading ISP (camera) firmware..."
+        "$IPSW" img4 create --im4p "$isp_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/isp-${boot_board}.img4" >/dev/null
+        "$IRECOVERY" -f "$PERSONAL_DIR/isp-${boot_board}.img4"
+        "$IRECOVERY" -c firmware
+        sleep 1
+    fi
+
+    local ave_im4p="${AVE_IM4P:-$ipad_fw/Firmware/ave/AppleAVE2FW_H11G.im4p}"
+    if [ "${MACOSONIPAD_LOAD_AVE:-1}" = "1" ] && [ -f "$ave_im4p" ]; then
+        info "  Loading AVE2 (video encoder) firmware..."
+        "$IPSW" img4 create --im4p "$ave_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/ave-${boot_board}.img4" >/dev/null
+        "$IRECOVERY" -f "$PERSONAL_DIR/ave-${boot_board}.img4"
+        "$IRECOVERY" -c firmware
+        sleep 1
+    fi
+
+    local ane_im4p="${ANE_IM4P:-$ipad_fw/Firmware/ane/h11_ane_fw_pontus_release.im4p}"
+    if [ "${MACOSONIPAD_LOAD_ANE:-1}" = "1" ] && [ -f "$ane_im4p" ]; then
+        info "  Loading ANE (Neural Engine) firmware..."
+        "$IPSW" img4 create --im4p "$ane_im4p" --im4m "$APTICKET" --output "$PERSONAL_DIR/ane-${boot_board}.img4" >/dev/null
+        "$IRECOVERY" -f "$PERSONAL_DIR/ane-${boot_board}.img4"
+        "$IRECOVERY" -c firmware
+        sleep 1
+    fi
+
+    info "[5/6] Uploading patched kernelcache.img4 LAST..."
+    "$IRECOVERY" -f "$bd/kernelcache.img4"
+
+    if [ ! -e /dev/cu.debug-console ]; then
+        info "[6/6] Executing bootx (no /dev/cu.debug-console present — watch the iPad screen)..."
+        "$IRECOVERY" -c bootx
+        return 0
+    fi
+
+    local log_file="$LOG_DIR/${set}-$(date +%Y%m%d-%H%M%S).log"
+    info "[6/6] Executing bootx and capturing SBU UART (up to ${uart_secs}s; auto-stops on panic or single-user prompt) -> $log_file"
+    "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY'
+import os, select, subprocess, sys, termios, time
+
+irecovery, log_path, secs, single_user = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4] == "1"
+fd = os.open("/dev/cu.debug-console", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+attrs = termios.tcgetattr(fd)
+attrs[0] = 0; attrs[1] = 0
+attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+attrs[3] = 0
+attrs[4] = termios.B115200; attrs[5] = termios.B115200
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+while select.select([fd], [], [], 0.1)[0]:
+    os.read(fd, 4096)
+
+p = subprocess.Popen([irecovery, "-c", "bootx"])
+total = 0
+panic_seen_at = None
+panic_done_at = None
+shell_ready_at = None
+last_rx_at = time.monotonic()
+tail_buf = b""
+PANIC_START = (b"panic(cpu ", b"Debugger message: panic", b"AppleSMC detected kPanicBegin")
+PANIC_END = (
+    b"Please go to https://panic.apple.com",
+    b"Attempting system restart",
+    b"Debugger synchronization timed out",
+)
+SHELL_READY = (b"Single-user boot", b"sh-3.2#", b":/# ")
+stopped_reason = None
+with open(log_path, "wb") as lf:
+    t0 = time.monotonic()
+    while True:
+        now = time.monotonic()
+        elapsed = now - t0
+        if elapsed >= secs:
+            break
+        if panic_done_at is not None and (now - panic_done_at) >= 1.5:
+            stopped_reason = f"PANIC finished at {elapsed:.1f}s"
+            break
+        if panic_seen_at is not None and (now - last_rx_at) >= 4.0:
+            stopped_reason = f"PANIC quiet for 4s at {elapsed:.1f}s"
+            break
+        if single_user and shell_ready_at is not None and (now - last_rx_at) >= 2.0:
+            stopped_reason = f"Single-user shell ready at {elapsed:.1f}s"
+            break
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            d = os.read(fd, 8192)
+            if d:
+                total += len(d)
+                last_rx_at = time.monotonic()
+                lf.write(d); lf.flush()
+                sys.stdout.write(d.decode("latin1", "replace"))
+                sys.stdout.flush()
+                tail_buf = (tail_buf + d)[-8192:]
+                if panic_seen_at is None and any(m in tail_buf for m in PANIC_START):
+                    panic_seen_at = last_rx_at
+                if panic_done_at is None and any(m in tail_buf for m in PANIC_END):
+                    panic_done_at = last_rx_at
+                    if panic_seen_at is None:
+                        panic_seen_at = last_rx_at
+                if single_user and shell_ready_at is None and any(m in tail_buf for m in SHELL_READY):
+                    shell_ready_at = last_rx_at
+p.wait(timeout=10)
+os.close(fd)
+if stopped_reason:
+    print(f"\n[macOSOniPad] Stopped UART capture early ({stopped_reason}; {total} bytes saved to {log_path})")
+else:
+    print(f"\n[macOSOniPad] UART capture complete ({total} bytes saved to {log_path})")
+PY
+}
+
+cmd_install() {
+    local existing_dev=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --existing-dev) existing_dev="${2:?--existing-dev requires /dev/disk1sN}"; shift 2 ;;
+            *) die "Unknown install option: $1" ;;
+        esac
+    done
+    local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
+    local kb_tar="$SCRATCH_DIR/keyboard_overlay.tar"
+    [ -s "$base_tar" ] || die "Missing staged rootfs tar: $base_tar — run ./run.sh setup first."
+
+    info "Checking ipad_ramdiskd connection..."
+    "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping
+    info "Existing APFS slices:"
+    "$PYTHON" "$REPO/scripts/install-ramdisk.sh" lsdev
+
+    if [ -n "$existing_dev" ]; then
+        info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into existing volume '$existing_dev'..."
+        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --existing-dev "$existing_dev"
+    else
+        info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into dedicated unencrypted volume '$MACOS_VOLNAME'..."
+        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --volname "$MACOS_VOLNAME"
+    fi
+
+    # Re-source config.env to pick up the exact SYSTEM_SPEC (/dev/disk1s<N>)
+    reload_config
+    if [ -s "$kb_tar" ]; then
+        info "Overlaying latest iPadKeyboard.app + TCC daemon onto $SYSTEM_SPEC..."
+        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$kb_tar" --existing-dev "$SYSTEM_SPEC"
+    fi
+
+    printf '%s\n' "$SYSTEM_SPEC" > "$PERSONAL_DIR/.macos_installed"
+
+    info "Rebuilding macos27.3-${BOARD} bootset for $ROOT_DEV ($SYSTEM_SPEC)..."
+    cmd_rebuild
+    info "Install complete! Target volume: $SYSTEM_SPEC ($ROOT_DEV)"
+}
+
+cmd_guided_boot() {
+    local mode="$1"
+    local set uart_secs label
+    if [ "$mode" = "ramdisk" ]; then
+        set="ramdisk27.3-${BOARD}"
+        uart_secs=25
+        label="Installer Ramdisk"
+    else
+        set="macos27.3-${BOARD}"
+        uart_secs=45
+        label="macOS 27.3"
+    fi
+
+    verify_bootset "$set"
+    banner "Tethered Boot: $label"
+
+    while true; do
+        printf 'STEP 1 of 3 — Enter clean DFU on your Mac:\n'
+        printf '  1. Plug your iPad directly into your Mac DFU USB-C port (USB-C <-> USB-C cable).\n'
+        printf '     (MacBook Pro: left-rear port closest to hinge/MagSafe;\n'
+        printf '      MacBook Air: port closest to hinge; Mac Studio/Mini: port closest to Ethernet.)\n'
+        printf '  2. Make sure the iPad is powered on (iPadOS, macOS, or Recovery) — it does NOT need to be unlocked.\n'
+        pause_enter "Press ENTER when the iPad is connected to your Mac DFU port..."
+
+        if ! ( cmd_dfu ); then
+            warn "Could not trigger DFU via macvdmtool."
+            printf 'Tips:\n'
+            printf '  - Try the other USB-C port closest to the hinge/power.\n'
+            printf '  - If the iPad screen is stuck black, force-restart it: quick VolUp, quick VolDown, hold Power ~10s.\n'
+            if ask_yes_no "Retry Step 1?" "Y"; then
+                continue
+            fi
+            return 1
+        fi
+
+        printf '\nSTEP 2 of 3 — Exploit DFU with Waveshare RP2350-USB-A:\n'
+        printf '  1. UNPLUG the USB-C <-> USB-C cable from the iPad.\n'
+        printf '  2. Make sure your RP2350-USB-A is plugged into your Mac and its LED is steady ORANGE.\n'
+        printf '     (If its LED is not steady orange, unplug and replug the RP2350 and wait ~2 seconds.)\n'
+        printf '  3. Plug the iPad into the RP2350 USB-A port using the SHORT USB-C <-> USB-A cable.\n'
+        printf '  4. Watch the RP2350 LED:\n'
+        printf '       ORANGE -> BLUE (running ~1-2s) -> solid GREEN (success!)\n'
+        printf '     (If it turns RED or stays BLUE >8s, it will auto-reboot back to ORANGE —\n'
+        printf '      unplug the iPad and retry from Step 1.)\n'
+
+        printf '\nSTEP 3 of 3 — Move iPad back to your Mac DFU port:\n'
+        printf '  1. As soon as the RP2350 LED turns solid GREEN, UNPLUG the iPad from the RP2350.\n'
+        printf '  2. Plug the iPad DIRECTLY back into your Mac DFU port (USB-C <-> USB-C cable).\n'
+        printf '     (The screen stays completely black — that is normal in pwned DFU!)\n'
+        pause_enter "Press ENTER once the iPad is plugged back into your Mac DFU port..."
+
+        if ( cmd_ibss "$set" && cmd_boot_from_recovery "$set" --uart-secs "$uart_secs" ); then
+            break
+        fi
+
+        warn "Boot handoff failed or timed out."
+        printf 'Tip: Check that the RP2350 LED turned solid GREEN before moving the iPad back to the Mac.\n'
+        if ! ask_yes_no "Start this DFU -> RP2350 -> Mac cycle over?" "Y"; then
+            return 1
+        fi
+    done
+
+    if [ "$mode" = "ramdisk" ]; then
+        info "Waiting for ipad_ramdiskd over USB..."
+        local ok=0 t=0
+        while [ "$t" -lt 20 ]; do
+            if "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping >/dev/null 2>&1; then
+                ok=1
+                break
+            fi
+            sleep 2
+            t=$((t + 2))
+        done
+        if [ "$ok" -eq 1 ]; then
+            info "ipad_ramdiskd is READY over USB!"
+        else
+            warn "Ramdisk is still coming up — you can verify manually with: ./scripts/install-ramdisk.sh ping"
+        fi
+    fi
+}
+
+cmd_dfu_menu() {
+    "$REPO/tools/iPadDFUMenu/build.sh" --install
+}
+
+cmd_wifi_join() {
+    local ssid="${1:?usage: ./run.sh wifi-join <SSID> [PASSWORD]}"
+    local pass="${2:-}"
+    local pubkey=""
+    if [ -f "$HOME/.ssh/id_ed25519.pub" ]; then
+        pubkey="$(cat "$HOME/.ssh/id_ed25519.pub")"
+    elif [ -f "$HOME/.ssh/id_rsa.pub" ]; then
+        pubkey="$(cat "$HOME/.ssh/id_rsa.pub")"
+    fi
+    info "Joining Wi-Fi '$ssid' on iPad en0 via CoreWLAN over SBU UART..."
+    local py_cmd
+    py_cmd="$("$PYTHON" - "$ssid" "$pass" "$pubkey" <<'PY'
+import json, sys
+ssid, pw, pub = sys.argv[1], sys.argv[2], sys.argv[3]
+js = (
+    'ObjC.import("CoreWLAN");'
+    'var i=$.CWWiFiClient.sharedWiFiClient.interface;'
+    'var e=Ref();'
+    'if(!i.powerOn) i.setPowerError(true,e);'
+    f'var n=i.scanForNetworksWithNameError({json.dumps(ssid)},e);'
+    'console.log("SCAN_COUNT="+(n?n.count:0));'
+    'if(n&&n.count>0){'
+    f'var ok=i.associateToNetworkPasswordError(n.anyObject,{json.dumps(pw) if pw else "null"},e);'
+    'console.log("ASSOC="+ok);'
+    '}'
+)
+lines = [
+    f"osascript -l JavaScript -e {json.dumps(js)} 2>&1",
+    "ipconfig set en0 DHCP 2>/dev/null || true",
+    "for t in 1 2 3 4 5 6; do",
+    "  IP=$(ifconfig en0 | awk '/inet /{print $2; exit}')",
+    "  [ -n \"$IP\" ] && break",
+    "  sleep 1",
+    "done",
+    "echo \"IPAD_IP=$IP\"",
+    "ifconfig en0 | grep -E 'inet |status'",
+]
+if pub:
+    lines.append(
+        f"mkdir -p /var/root/.ssh; chmod 700 /var/root/.ssh; "
+        f"grep -qxF {json.dumps(pub)} /var/root/.ssh/authorized_keys 2>/dev/null || "
+        f"printf '%s\\n' {json.dumps(pub)} >> /var/root/.ssh/authorized_keys; "
+        f"chmod 600 /var/root/.ssh/authorized_keys"
+    )
+print("\n".join(lines))
+PY
+)"
+    "$PYTHON" "$REPO/tools/uart_shell.py" exec "$py_cmd" --timeout 25
+}
+
+wizard_configure_env() {
+    banner "Step 1: Workspace & KDK Configuration"
+
+    if [ ! -f "$REPO/config.env" ]; then
+        cp "$REPO/config.env.example" "$REPO/config.env"
+        info "Created $REPO/config.env from config.env.example"
+    fi
+    reload_config
+
+    # Scratch disk selection (~65 GB needed for IPSWs, extracted firmware, and staged rootfs tar)
+    local avail_gb
+    mkdir -p "$SCRATCH_DIR"
+    avail_gb="$(df -g "$SCRATCH_DIR" | awk 'NR==2 {print $4}')"
+    printf 'Scratch directory (stores downloaded IPSWs, firmware, and staged rootfs — needs ~65 GB):\n'
+    printf '  Current: %s (%s GB free)\n' "$SCRATCH_DIR" "${avail_gb:-?}"
+
+    if [ "${avail_gb:-0}" -lt 65 ] || ask_yes_no "Change scratch directory (e.g. to an external SSD)?" "N"; then
+        printf '\nMounted volumes:\n'
+        df -h / /Volumes/* 2>/dev/null | awk 'NR==1 || /^\/dev\//' || true
+        printf '\nEnter scratch directory path [%s]: ' "$SCRATCH_DIR"
+        local new_scratch
+        read -r new_scratch
+        if [ -n "$new_scratch" ]; then
+            new_scratch="${new_scratch/#\~/$HOME}"
+            mkdir -p "$new_scratch"
+            set_config_var "SCRATCH_DIR" "$new_scratch"
+            reload_config
+            info "Updated SCRATCH_DIR -> $SCRATCH_DIR"
+        fi
+    fi
+
+    # KDK check (required when MACOSONIPAD_KEXTPORT=1 for Bluetooth, Apple Pencil pairing, Keychain/Passwords)
+    printf '\nKernel Debug Kit (KDK) for macOS build %s:\n' "${MAC_BUILD:-26C62}"
+    local kdk_found=""
+    if kdk_found="$(detect_kdk_root)"; then
+        printf '  [OK] Detected KDK at: %s\n' "$kdk_found"
+        set_config_var "MACOSONIPAD_KDK_ROOT" "$kdk_found"
+        set_config_var "MACOSONIPAD_KEXTPORT" "1"
+        reload_config
+    else
+        printf '  [!] No macOS %s KDK detected yet.\n' "${MAC_BUILD:-26C62}"
+        printf '      The KDK enables Bluetooth, Apple Pencil pairing, Passwords/Keychain, and EncryptedArchive.\n'
+        printf '      To install it:\n'
+        printf '        1. Download "Kernel Debug Kit" for macOS build %s from developer.apple.com/download/all/\n' "${MAC_BUILD:-26C62}"
+        printf '        2. Open the .dmg and install KernelDebugKit.pkg (installs to /Library/Developer/KDKs/).\n\n'
+        printf '  Options:\n'
+        printf '    1) I just installed it — re-check now\n'
+        printf '    2) Enter a custom path to <KDK>/System/Library\n'
+        printf '    3) Continue without KDK for now (sets MACOSONIPAD_KEXTPORT=0; can enable later)\n'
+        while true; do
+            printf '  Choose [1/2/3]: '
+            local kchoice
+            read -r kchoice
+            case "$kchoice" in
+                1)
+                    if kdk_found="$(detect_kdk_root)"; then
+                        printf '  [OK] Detected KDK at: %s\n' "$kdk_found"
+                        set_config_var "MACOSONIPAD_KDK_ROOT" "$kdk_found"
+                        set_config_var "MACOSONIPAD_KEXTPORT" "1"
+                        reload_config
+                        break
+                    else
+                        warn "Still not found under /Library/Developer/KDKs/ or $SCRATCH_DIR/kdk_${MAC_BUILD:-26C62}/."
+                    fi
+                    ;;
+                2)
+                    printf '  Path to <KDK>/System/Library (or .kdk bundle): '
+                    local custom_kdk
+                    read -r custom_kdk
+                    custom_kdk="${custom_kdk/#\~/$HOME}"
+                    if [ -d "$custom_kdk/System/Library/Extensions" ]; then
+                        custom_kdk="$custom_kdk/System/Library"
+                    fi
+                    if [ -d "$custom_kdk/Extensions" ]; then
+                        set_config_var "MACOSONIPAD_KDK_ROOT" "$custom_kdk"
+                        set_config_var "MACOSONIPAD_KEXTPORT" "1"
+                        reload_config
+                        info "Using KDK at $custom_kdk"
+                        break
+                    else
+                        warn "Directory '$custom_kdk/Extensions' does not exist."
+                    fi
+                    ;;
+                3)
+                    set_config_var "MACOSONIPAD_KEXTPORT" "0"
+                    reload_config
+                    info "Set MACOSONIPAD_KEXTPORT=0 in config.env (you can install the KDK and re-run ./start.sh anytime)."
+                    break
+                    ;;
+                *)
+                    printf '  Please enter 1, 2, or 3.\n'
+                    ;;
+            esac
+        done
+    fi
+}
+
+wizard_print_status() {
+    local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
+    local m_tools="[ ]" m_uf2="[ ]" m_tar="[ ]" m_tkt="[ ]" m_boot="[ ]" m_inst="[ ]"
+    [ -x "$REPO/.venv/bin/python" ] && [ -x "$MACVDMTOOL" ] && m_tools="[x]"
+    [ -s "$RP2350_UF2" ] && m_uf2="[x]"
+    [ -s "$base_tar" ] && m_tar="[x]"
+    [ -s "$APTICKET" ] && m_tkt="[x]"
+    [ -s "$REPO/out/boot/macos27.3-${BOARD}/kernelcache.img4" ] && \
+        [ -s "$REPO/out/boot/ramdisk27.3-${BOARD}/ramdisk.img4" ] && m_boot="[x]"
+    [ -f "$PERSONAL_DIR/.macos_installed" ] && m_inst="[x]"
+
+    printf 'Current setup status (%s / %s):\n' "$BOARD" "$SCRATCH_DIR"
+    printf '  %s 1. Host tools, Python venv, & macvdmtool\n' "$m_tools"
+    printf '  %s 2. Waveshare RP2350-USB-A firmware (.uf2) built\n' "$m_uf2"
+    printf '  %s 3. IPSWs downloaded, firmware extracted, & macOS rootfs staged\n' "$m_tar"
+    printf '  %s 4. Per-device Apple APTicket fetched\n' "$m_tkt"
+    printf '  %s 5. Ramdisk & macOS bootsets built and verified\n' "$m_boot"
+    printf '  %s 6. macOS installed onto dedicated dual-boot volume on iPad\n' "$m_inst"
+}
+
+wizard_post_boot_extras() {
+    banner "macOS is Booting on Your iPad!"
+    printf 'What to expect on first boot:\n'
+    printf '  - The iPad will auto-log in to the desktop as user "%s" (password: "%s").\n' \
+        "${IPAD_MACOS_USER:-admin}" "${IPAD_MACOS_PASSWORD:-ipad}"
+    printf '  - Stock iPadOS was NOT modified. Rebooting normally (without tethered boot) returns to iPadOS.\n'
+    printf '  - To boot macOS again later, just run: ./start.sh (and choose "Boot macOS now") or ./start.sh macos.\n\n'
+
+    if ask_yes_no "Join Wi-Fi and install your SSH public key on the booted iPad now?" "N"; then
+        printf 'Wait until the macOS desktop is visible on the iPad, then enter your Wi-Fi details.\n'
+        printf 'Wi-Fi SSID: '
+        local ssid pass
+        read -r ssid
+        if [ -n "$ssid" ]; then
+            printf 'Wi-Fi Password (leave empty for open network): '
+            read -rs pass
+            printf '\n'
+            cmd_wifi_join "$ssid" "$pass" || warn "Wi-Fi join failed — you can also join Wi-Fi from the macOS menu bar."
+        fi
+    fi
+
+    if [ ! -d "/Applications/iPadDFU.app" ] && ask_yes_no "Install optional iPadDFU.app menu bar helper on this Mac?" "N"; then
+        cmd_dfu_menu || warn "iPadDFU.app install failed — you can run ./run.sh dfu-menu anytime."
+    fi
+}
+
+cmd_wizard_full() {
+    banner "macOS on iPad — Guided End-to-End Setup Wizard"
+    printf 'This wizard guides you through every step from a fresh Mac to a running macOS desktop.\n'
+    printf 'Stock iPadOS stays completely intact (macOS installs to its own APFS volume).\n\n'
+    printf 'Hardware checklist:\n'
+    printf '  - iPad Pro 11-inch (A12Z, 2020)\n'
+    printf '  - Waveshare RP2350-USB-A microcontroller\n'
+    printf '  - 1x USB-C to USB-C data cable (connects Mac DFU port <-> iPad)\n'
+    printf '  - 1x short USB-C to USB-A data cable (connects RP2350 USB-A <-> iPad)\n'
+    printf '  - Apple silicon Mac with ~65 GB free space\n'
+    pause_enter "Press ENTER to begin..."
+
+    wizard_configure_env
+
+    banner "Step 2: Build Tools, Download IPSWs, & Stage macOS Rootfs"
+    printf 'This downloads the iPadOS & macOS IPSWs, extracts firmware, compiles shims/RP2350 UF2,\n'
+    printf 'and builds the staged macOS rootfs archive (already-completed parts are skipped automatically).\n'
+    cmd_setup
+
+    if ask_yes_no "Flash (or re-flash) your Waveshare RP2350-USB-A dongle now? (Skip if already flashed)" "Y"; then
+        cmd_flash_rp2350
+    fi
+
+    if [ ! -s "$APTICKET" ]; then
+        cmd_fetch_ticket
+    else
+        info "Using existing APTicket at $APTICKET"
+    fi
+
+    banner "Step 3: Build & Verify Bootsets"
+    cmd_rebuild
+
+    local do_install=1
+    if [ -f "$PERSONAL_DIR/.macos_installed" ]; then
+        local prev_spec
+        prev_spec="$(cat "$PERSONAL_DIR/.macos_installed")"
+        printf '\nmacOS was previously installed to %s.\n' "$prev_spec"
+        if ! ask_yes_no "Reinstall macOS onto the iPad (boots installer ramdisk first)?" "N"; then
+            do_install=0
+        fi
+    fi
+
+    if [ "$do_install" -eq 1 ]; then
+        banner "Step 4: Boot Installer Ramdisk & Install macOS onto iPad"
+        printf 'We will now boot the lightweight USB installer ramdisk on your iPad.\n'
+        printf 'It creates a dedicated "%s" APFS volume alongside iPadOS without touching iPadOS.\n' "$MACOS_VOLNAME"
+        cmd_guided_boot ramdisk
+
+        printf '\nStreaming macOS onto the iPad over USB...\n'
+        while true; do
+            if ( cmd_install ); then
+                reload_config
+                break
+            fi
+            warn "Install failed or ramdisk was not ready yet."
+            if ! ask_yes_no "Retry installing onto the booted ramdisk?" "Y"; then
+                return 1
+            fi
+        done
+    fi
+
+    banner "Step 5: Boot Native macOS on Your iPad"
+    printf 'Everything is installed and your macOS bootset is ready!\n'
+    printf 'We will do one quick DFU -> RP2350 -> Mac USB cycle to launch macOS.\n'
+    cmd_guided_boot macos
+    wizard_post_boot_extras
+}
+
+cmd_wizard() {
+    banner "macOS on iPad (A12Z) — Setup & Boot Wizard"
+    wizard_print_status
+    printf '\nWhat would you like to do?\n'
+    printf '  1) Full guided setup (first-time setup, or resume from where you left off)\n'
+    printf '  2) Boot macOS now (guided DFU -> RP2350 -> Mac USB-C)\n'
+    printf '  3) Flash / re-flash Waveshare RP2350-USB-A dongle\n'
+    printf '  4) Install or reinstall macOS on iPad (boot ramdisk + install + rebuild)\n'
+    printf '  5) Rebuild bootsets only (after editing config/patches)\n'
+    printf '  6) Join Wi-Fi & install SSH key on currently booted iPad\n'
+    printf '  7) Install iPadDFU.app menu bar helper on this Mac\n'
+    printf '  q) Quit\n\n'
+
+    local default_choice="1"
+    if [ -f "$PERSONAL_DIR/.macos_installed" ] && [ -s "$REPO/out/boot/macos27.3-${BOARD}/kernelcache.img4" ]; then
+        default_choice="2"
+    fi
+    printf 'Choose [%s]: ' "$default_choice"
+    local choice
+    read -r choice
+    choice="${choice:-$default_choice}"
+
+    case "$choice" in
+        1) cmd_wizard_full ;;
+        2)
+            cmd_guided_boot macos
+            wizard_post_boot_extras
+            ;;
+        3) cmd_flash_rp2350 ;;
+        4)
+            cmd_guided_boot ramdisk
+            cmd_install
+            if ask_yes_no "Boot macOS now?" "Y"; then
+                cmd_guided_boot macos
+                wizard_post_boot_extras
+            fi
+            ;;
+        5) cmd_rebuild ;;
+        6)
+            printf 'Wi-Fi SSID: '
+            local ssid pass
+            read -r ssid
+            [ -n "$ssid" ] || die "SSID cannot be empty."
+            printf 'Wi-Fi Password (leave empty for open network): '
+            read -rs pass
+            printf '\n'
+            cmd_wifi_join "$ssid" "$pass"
+            ;;
+        7) cmd_dfu_menu ;;
+        q|Q) exit 0 ;;
+        *) die "Unknown choice: $choice" ;;
+    esac
+}
+
+if [ $# -eq 0 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+        SUB="wizard"
+    else
+        SUB="help"
+    fi
+else
+    SUB="$1"
+    shift
+fi
+
+case "$SUB" in
+    wizard)             cmd_wizard "$@" ;;
+    setup)              cmd_setup "$@" ;;
+    flash-rp2350)       cmd_flash_rp2350 "$@" ;;
+    fetch-ticket)       cmd_fetch_ticket "$@" ;;
+    dfu-menu)           cmd_dfu_menu "$@" ;;
+    rebuild)            cmd_rebuild "$@" ;;
+    dfu)                cmd_dfu "$@" ;;
+    ibss)               cmd_ibss "$@" ;;
+    boot-from-recovery) cmd_boot_from_recovery "$@" ;;
+    uart-exec)          "$PYTHON" "$REPO/tools/uart_shell.py" exec "$@" ;;
+    uart-shell)         "$PYTHON" "$REPO/tools/uart_shell.py" interactive "$@" ;;
+    wifi-join)          cmd_wifi_join "$@" ;;
+    ramdisk)            cmd_guided_boot ramdisk "$@" ;;
+    install)            cmd_install "$@" ;;
+    macos)              cmd_guided_boot macos "$@" ;;
+    all)                cmd_wizard_full "$@" ;;
+    *)
+        sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+esac

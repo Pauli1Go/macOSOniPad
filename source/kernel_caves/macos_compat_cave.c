@@ -39,6 +39,7 @@ extern void apply_instances_miss(void);
 extern void get_metaclass_resume(void);
 
 extern int bsd_sleep0(void *chan, int pri, const char *wmsg, uint64_t abstime, void *cont, void *mtx);
+extern int bsd_tsleep(void *chan, int pri, const char *wmsg, int timo);
 extern void bsd_wakeup(void *chan);
 extern int uio_addiov(void *uio, uint64_t baseaddr, uint64_t length);
 extern int dofileread(void *proc, int fd, void *uio, int flags, int64_t *retval);
@@ -62,6 +63,8 @@ extern void *k_proc_find(int pid);
 extern int k_proc_rele(void *proc);
 extern int k_proc_pidversion(void *proc);
 extern int ioacc_configure_power_orig(void *mgr, uint32_t mode);
+extern int ioacc_configure_power_post(void *mgr, uint32_t enabled);
+extern int diag_corpse_pid_orig(void *proc);
 extern void pspa_validate_3(void);
 extern void pspa_validate_next(void);
 extern void pspa_validate_err(void);
@@ -71,6 +74,8 @@ extern void pspa_apply_err(void);
 
 #define EPERM  1
 #define ENOENT 2
+#define ESRCH  3
+#define ENOATTR 93
 #define EINTR  4
 #define EAGAIN 35
 #define EEXIST 17
@@ -202,6 +207,8 @@ static inline void *proc_get_ipc_space(void *p) {
     return space;
 }
 
+extern uint32_t cave_proc_read_task_asid(void *p, uint32_t cur_pid);
+
 static struct asid_session *audit_find_session_locked(uint32_t asid) {
     for (int i = 0; i < MAX_ASID_SESSIONS; i++) {
         if (g_asid_sessions[i].asid == asid && asid != 0u) {
@@ -314,6 +321,12 @@ static uint32_t audit_proc_resolve_asid_locked(void *p) {
             return g_audit_slots[i].asid;
         }
     }
+    /* Fall back to task's persistent audit_token.val[6] so evicting g_audit_slots[128]
+     * under normal macOS process counts (700+) never snaps a proc back to INITIAL_ASID. */
+    uint32_t task_asid = cave_proc_read_task_asid(p, cur_pid);
+    if (task_asid > INITIAL_ASID && task_asid != 0xffffffffu) {
+        return task_asid;
+    }
     /* Inherit parent's ASID on fork/spawn if parent has a non-default session. */
     uint32_t ppid = proc_read_ppid(p);
     if (ppid > 1u) {
@@ -348,6 +361,47 @@ static void proc_get_audit(void *p, uint32_t *auid_out, uint32_t *asid_out, uint
     if (auid_out) *auid_out = auid;
     if (asid_out) *asid_out = asid;
     if (flags_out) *flags_out = flags;
+}
+
+__attribute__((noinline))
+static int audit_lookup_pid_info(void *p, uint32_t target_pid, uint32_t *auid_out, uint32_t *asid_out, uint64_t *flags_out) {
+    uint32_t cur_pid = proc_read_pid(p);
+    uint32_t fallback_asid = 0;
+    if (target_pid != cur_pid) {
+        void *tp = k_proc_find((int)target_pid);
+        if (!tp) return ESRCH;
+        fallback_asid = cave_proc_read_task_asid(tp, target_pid);
+        k_proc_rele(tp);
+    }
+    uint32_t asid = INITIAL_ASID;
+    uint32_t auid = DEFAULT_AUID;
+    uint64_t flags = 1ull;
+    uint64_t daif = audit_lock_acquire();
+    if (target_pid == cur_pid) {
+        asid = audit_proc_resolve_asid_locked(p);
+    } else {
+        for (int i = 0; i < MAX_AUDIT_PROCS; i++) {
+            if (g_audit_slots[i].pid == target_pid && g_audit_slots[i].asid) {
+                asid = g_audit_slots[i].asid;
+                break;
+            }
+        }
+        if (asid == INITIAL_ASID && fallback_asid > INITIAL_ASID && fallback_asid != 0xffffffffu) {
+            asid = fallback_asid;
+        }
+    }
+    struct asid_session *s = audit_find_session_locked(asid);
+    if (s) {
+        auid = s->auid;
+        flags = s->flags;
+    } else if (asid != INITIAL_ASID) {
+        flags = 0ull;
+    }
+    audit_lock_release(daif);
+    *auid_out = auid;
+    *asid_out = asid;
+    if (flags_out) *flags_out = flags;
+    return 0;
 }
 
 /* #350 audit(void *record, int length) */
@@ -432,39 +486,15 @@ int cave_auditon(void *p, void *uap, int32_t *retval) {
         int err = copyin(u_ptr, &pi, sizeof(pi));
         if (err) return err;
         uint32_t target_pid = pi.ap_pid;
-        uint32_t asid = INITIAL_ASID;
-        uint32_t auid = DEFAULT_AUID;
-        uint64_t flags = 1ull;
-        uint64_t daif = audit_lock_acquire();
-        if (target_pid == proc_read_pid(p)) {
-            asid = audit_proc_resolve_asid_locked(p);
-        } else {
-            for (int i = 0; i < MAX_AUDIT_PROCS; i++) {
-                if (g_audit_slots[i].pid == target_pid && g_audit_slots[i].asid) {
-                    asid = g_audit_slots[i].asid;
-                    break;
-                }
-            }
-        }
-        struct asid_session *s = audit_find_session_locked(asid);
-        if (s) {
-            auid = s->auid;
-            flags = s->flags;
-        } else if (asid != INITIAL_ASID) {
-            flags = 0ull;
-        }
-        audit_lock_release(daif);
+        uint32_t asid = 0, auid = 0;
+        uint64_t flags = 0;
+        err = audit_lookup_pid_info(p, target_pid, &auid, &asid, &flags);
+        if (err) return err;
+        for (uint64_t i = 0; i < sizeof(pi); i++) ((uint8_t *)&pi)[i] = 0;
+        pi.ap_pid = target_pid;
         pi.ap_auid = auid;
-        pi.ap_mask_succ = 0;
-        pi.ap_mask_fail = 0;
-        pi.at_port = 0;
         pi.at_type = 4;
-        pi.at_addr[0] = 0;
-        pi.at_addr[1] = 0;
-        pi.at_addr[2] = 0;
-        pi.at_addr[3] = 0;
         pi.ap_asid = asid;
-        pi._pad = 0;
         pi.ap_flags = flags;
         err = copyout(&pi, u_ptr, sizeof(pi));
         if (err) return err;
@@ -479,27 +509,12 @@ int cave_auditon(void *p, void *uap, int32_t *retval) {
         int err = copyin(u_ptr, &pi, sizeof(pi));
         if (err) return err;
         uint32_t target_pid = pi.ap_pid;
-        uint32_t asid = INITIAL_ASID;
-        uint32_t auid = DEFAULT_AUID;
-        uint64_t daif = audit_lock_acquire();
-        if (target_pid == proc_read_pid(p)) {
-            asid = audit_proc_resolve_asid_locked(p);
-        } else {
-            for (int i = 0; i < MAX_AUDIT_PROCS; i++) {
-                if (g_audit_slots[i].pid == target_pid && g_audit_slots[i].asid) {
-                    asid = g_audit_slots[i].asid;
-                    break;
-                }
-            }
-        }
-        struct asid_session *s = audit_find_session_locked(asid);
-        if (s) auid = s->auid;
-        audit_lock_release(daif);
+        uint32_t asid = 0, auid = 0;
+        err = audit_lookup_pid_info(p, target_pid, &auid, &asid, (uint64_t *)0);
+        if (err) return err;
+        for (uint64_t i = 0; i < sizeof(pi); i++) ((uint8_t *)&pi)[i] = 0;
+        pi.ap_pid = target_pid;
         pi.ap_auid = auid;
-        pi.ap_mask_succ = 0;
-        pi.ap_mask_fail = 0;
-        pi.at_port = 0;
-        pi.at_machine = 0;
         pi.ap_asid = asid;
         err = copyout(&pi, u_ptr, sizeof(pi));
         if (err) return err;
@@ -772,29 +787,7 @@ int cave_audit_session_port(void *p, void *uap, int32_t *retval) {
     return 0;
 }
 
-/*
- * #483 csrctl(uint32_t op, void *useraddr, size_t usersize)
- *   op 0: CSR_SYSCALL_CHECK              -> return 0 (allowed)
- *   op 1: CSR_SYSCALL_GET_ACTIVE_CONFIG  -> copyout 0x87f
- *   op 2: CSR_SYSCALL_CHECK_POLICY       -> return 0 (allowed)
- */
-int cave_csrctl(void *p, void *uap, int32_t *retval) {
-    (void)p;
-    const uint64_t *args = (const uint64_t *)uap;
-    uint32_t op = (uint32_t)args[0];
-    uint64_t u_ptr = args[1];
-    uint64_t u_sz  = args[2];
-
-    if (op == 1) {
-        if (!u_ptr || u_sz < 4) return EINVAL;
-        /* Include CSR_ALLOW_APPLE_INTERNAL (0x10) so `log config --mode private_data:on` works. */
-        uint32_t cfg = 0x00000fffu;
-        int err = copyout(&cfg, u_ptr, sizeof(cfg));
-        if (err) return err;
-    }
-    retval[0] = 0;
-    return 0;
-}
+/* #483 csrctl moved to kernel_caves/xnu_parity_cave.c to stay inside the 12 KB gap. */
 
 /* ============================================================================
  * S_ISUID / S_ISGID credential elevation for exec_handle_sugid
@@ -1317,8 +1310,11 @@ int cave_semctl(void *p, void *uap, int32_t *retval) {
         sem_lock();
         s = sem_find_by_id(semid);
         if (!s) { sem_unlock(); return EIDRM; }
-        for (int i = 0; i < s->nsems; i++) {
+        int cnt = (n < s->nsems) ? n : s->nsems;
+        for (int i = 0; i < cnt; i++) {
             if (tmp[i] > 32767) { sem_unlock(); return ERANGE; }
+        }
+        for (int i = 0; i < cnt; i++) {
             s->vals[i] = tmp[i];
             s->last_pid[i] = pid;
         }
@@ -1380,50 +1376,43 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
     int err = copyin(u_sops, ops, nsops * sizeof(struct sembuf_k));
     if (err) return err;
 
+    int waited = 0;
     for (;;) {
         sem_lock();
         struct sysv_sem_set *s = sem_find_by_id(semid);
         if (!s) {
             sem_unlock();
-            return EIDRM;
+            return waited ? EIDRM : EINVAL;
         }
 
+        int32_t cur_vals[SYSV_MAX_NSEMS];
+        for (int j = 0; j < s->nsems; j++) cur_vals[j] = s->vals[j];
         int block_idx = -1;
         int block_zero = 0;
         for (uint64_t i = 0; i < nsops; i++) {
             uint16_t num = ops[i].sem_num;
-            if (num >= s->nsems) {
-                sem_unlock();
-                return EINVAL;
-            }
-            int32_t cur = s->vals[num];
+            if (num >= s->nsems) { sem_unlock(); return EINVAL; }
+            int32_t cur = cur_vals[num];
             int16_t op = ops[i].sem_op;
             if (op < 0) {
                 if (cur < -op) {
-                    if (ops[i].sem_flg & IPC_NOWAIT) {
-                        sem_unlock();
-                        return EAGAIN;
-                    }
+                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(); return EAGAIN; }
                     block_idx = (int)num;
                     block_zero = 0;
                     break;
                 }
             } else if (op == 0) {
                 if (cur != 0) {
-                    if (ops[i].sem_flg & IPC_NOWAIT) {
-                        sem_unlock();
-                        return EAGAIN;
-                    }
+                    if (ops[i].sem_flg & IPC_NOWAIT) { sem_unlock(); return EAGAIN; }
                     block_idx = (int)num;
                     block_zero = 1;
                     break;
                 }
-            } else {
-                if (cur + op > 32767) {
-                    sem_unlock();
-                    return ERANGE;
-                }
+            } else if (cur + op > 32767) {
+                sem_unlock();
+                return ERANGE;
             }
+            cur_vals[num] = cur + op;
         }
 
         if (block_idx < 0) {
@@ -1447,8 +1436,8 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
         else s->ncnt[block_idx]++;
         void *chan = (void *)s;
         sem_unlock();
-
-        int serr = bsd_sleep0(chan, PCATCH | PZERO, k_sem_wmsg, 0, (void *)0, (void *)0);
+        waited = 1;
+        int serr = bsd_tsleep(chan, PCATCH | PZERO, k_sem_wmsg, 10 /* 100 ms */);
 
         sem_lock();
         if (s->used && s->semid == semid) {
@@ -1457,145 +1446,8 @@ int cave_semop(void *p, void *uap, int32_t *retval) {
         }
         sem_unlock();
 
-        if (serr) return EINTR;
+        if (serr && serr != EAGAIN) return EINTR;
     }
-}
-
-/* ============================================================================
- * In-kernel sendfile (#337) via XNU uio_addiov + dofileread + dofilewrite
- *
- * Signature: int sendfile(int fd, int s, off_t offset, off_t *len,
- *                         struct sf_hdtr *hdtr, int flags)
- * Uses UIO_SYSSPACE (2) with a 2 KiB kernel stack bounce buffer so it works
- * transparently for every binary without userspace interposition.
- * ============================================================================ */
-
-struct sf_hdtr_k {
-    uint64_t headers;
-    int32_t  hdr_cnt;
-    int32_t  _pad0;
-    uint64_t trailers;
-    int32_t  trl_cnt;
-    int32_t  _pad1;
-};
-
-struct user_iovec_k {
-    uint64_t iov_base;
-    uint64_t iov_len;
-};
-
-static inline void *sign_da_disc(void *ptr, uint64_t addr, uint16_t disc) {
-    uint64_t ctx = (addr & 0x0000ffffffffffffULL) | ((uint64_t)disc << 48);
-    void *res = ptr;
-    __asm__ volatile("pacda %0, %1" : "+r"(res) : "r"(ctx));
-    return res;
-}
-
-static void init_stack_uio(uint8_t uio[0x48], int64_t offset, int segflg, int rw) {
-    for (int i = 0; i < 0x48; i++) uio[i] = 0;
-    void *iovp = (void *)(uio + 0x38);
-    *(void **)(uio + 0x00) = sign_da_disc(iovp, (uint64_t)(uio + 0x00), 0xb20du);
-    *(void **)(uio + 0x08) = sign_da_disc(iovp, (uint64_t)(uio + 0x08), 0x4c74u);
-    *(uint32_t *)(uio + 0x10) = 1; /* uio_iovcnt */
-    *(int64_t  *)(uio + 0x18) = offset;
-    *(uint32_t *)(uio + 0x20) = (uint32_t)segflg; /* 2=UIO_SYSSPACE, 8=UIO_USERSPACE64 */
-    *(uint32_t *)(uio + 0x24) = (uint32_t)rw;     /* 0=UIO_READ, 1=UIO_WRITE */
-    *(uint32_t *)(uio + 0x30) = 1; /* uio_max_iovs */
-}
-
-static int send_user_iovecs(void *p, int sock, uint64_t u_iovs, int cnt, int64_t *sent_total) {
-    if (!u_iovs || cnt <= 0) return 0;
-    if (cnt > 64) return EINVAL;
-    for (int i = 0; i < cnt; i++) {
-        struct user_iovec_k iov;
-        int err = copyin(u_iovs + (uint64_t)i * sizeof(iov), &iov, sizeof(iov));
-        if (err) return err;
-        uint64_t off = 0;
-        while (off < iov.iov_len) {
-            uint8_t uio[0x48];
-            init_stack_uio(uio, -1, 8 /* UIO_USERSPACE64 */, 1 /* UIO_WRITE */);
-            if (uio_addiov(uio, iov.iov_base + off, iov.iov_len - off) != 0) return EINVAL;
-            int64_t wrote = 0;
-            err = dofilewrite(p, sock, uio, 0, 0, &wrote);
-            if (err) return err;
-            if (wrote <= 0) return EAGAIN;
-            off += (uint64_t)wrote;
-            *sent_total += wrote;
-        }
-    }
-    return 0;
-}
-
-/* #337 sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr, int flags) */
-int cave_sendfile(void *p, void *uap, int32_t *retval) {
-    const uint64_t *args = (const uint64_t *)uap;
-    int fd = (int)(int64_t)args[0];
-    int sock = (int)(int64_t)args[1];
-    int64_t cur_off = (int64_t)args[2];
-    uint64_t u_lenp = args[3];
-    uint64_t u_hdtr = args[4];
-
-    if (cur_off < 0 || !u_lenp) return EINVAL;
-
-    int64_t req_len = 0;
-    int err = copyin(u_lenp, &req_len, sizeof(req_len));
-    if (err) return err;
-
-    struct sf_hdtr_k hdtr;
-    int has_hdtr = 0;
-    if (u_hdtr) {
-        err = copyin(u_hdtr, &hdtr, sizeof(hdtr));
-        if (err) return err;
-        has_hdtr = 1;
-    }
-
-    int64_t sent_total = 0;
-    if (has_hdtr && hdtr.headers && hdtr.hdr_cnt > 0) {
-        err = send_user_iovecs(p, sock, hdtr.headers, hdtr.hdr_cnt, &sent_total);
-        if (err) goto out;
-    }
-
-    int64_t want = (req_len > 0) ? req_len : 0x7fffffffffffffffLL;
-    uint8_t kbuf[2048];
-    while (sent_total < want) {
-        uint64_t chunk = sizeof(kbuf);
-        if ((int64_t)chunk > (want - sent_total)) {
-            chunk = (uint64_t)(want - sent_total);
-        }
-        uint8_t ruio[0x48];
-        init_stack_uio(ruio, cur_off, 2 /* UIO_SYSSPACE */, 0 /* UIO_READ */);
-        if (uio_addiov(ruio, (uint64_t)(uintptr_t)kbuf, chunk) != 0) { err = EINVAL; goto out; }
-        int64_t nread = 0;
-        err = dofileread(p, fd, ruio, 1 /* FOF_OFFSET */, &nread);
-        if (err) goto out;
-        if (nread <= 0) break;
-
-        int64_t off_w = 0;
-        while (off_w < nread) {
-            uint8_t wuio[0x48];
-            init_stack_uio(wuio, -1, 2 /* UIO_SYSSPACE */, 1 /* UIO_WRITE */);
-            if (uio_addiov(wuio, (uint64_t)(uintptr_t)(kbuf + off_w), (uint64_t)(nread - off_w)) != 0) {
-                err = EINVAL; goto out;
-            }
-            int64_t nw = 0;
-            err = dofilewrite(p, sock, wuio, 0, 0, &nw);
-            if (err) goto out;
-            if (nw <= 0) { err = EAGAIN; goto out; }
-            off_w += nw;
-            sent_total += nw;
-        }
-        cur_off += nread;
-    }
-
-    if (has_hdtr && hdtr.trailers && hdtr.trl_cnt > 0) {
-        err = send_user_iovecs(p, sock, hdtr.trailers, hdtr.trl_cnt, &sent_total);
-        if (err) goto out;
-    }
-
-out:
-    (void)copyout(&sent_total, u_lenp, sizeof(sent_total));
-    retval[0] = 0;
-    return err;
 }
 
 /* ============================================================================
@@ -1765,9 +1617,10 @@ __attribute__((naked)) void pthread_kill_diag_trampoline(void) {
  * faulting PCs are visible immediately.
  * ============================================================================ */
 static const char k_fmt_sigill[]  = "[user-sigill] ec=0x%x pc=0x%llx lr=0x%llx insn=0x%08x\n";
-static const char k_fmt_sigtrap[] = "[user-sigtrap] esr=0x%x pc=0x%llx lr=0x%llx\n";
+static const char k_fmt_sigtrap[] = "[user-sigtrap] esr=0x%x pc=0x%llx lr=0x%llx x0=0x%llx\n";
 static uint32_t g_sigill_log_cnt;
 static uint32_t g_sigtrap_log_cnt;
+static uint32_t g_unrec_brk_cnt;
 
 static void darwin_printf4(const char *fmt, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     __asm__ volatile(
@@ -2048,14 +1901,22 @@ int emulate_armv84_el0(void *state_ptr, uint32_t ec) {
 }
 
 void diag_log_sigtrap(void *state_ptr, uint32_t esr) {
-    if (g_sigtrap_log_cnt >= 30u) return;
+    uint32_t imm = esr & 0xffffu;
+    int do_log = 0;
+    if (g_sigtrap_log_cnt < 30u) {
+        g_sigtrap_log_cnt++;
+        do_log = 1;
+    } else if (imm >= 0xb000u && (g_unrec_brk_cnt++ & 0xfu) == 0u) {
+        do_log = 1;
+    }
+    if (!do_log) return;
     const char *st = (const char *)state_ptr;
     if (*(const uint32_t *)st != 0x15u) return;
     if ((*(const uint32_t *)(st + 0x110u) & 0x0Cu) != 0u) return;
-    g_sigtrap_log_cnt++;
+    uint64_t x0 = *(const uint64_t *)(st + 0x08u);
     uint64_t pc = *(const uint64_t *)(st + 0x108u);
     uint64_t lr = *(const uint64_t *)(st + 0xF8u);
-    darwin_printf3(k_fmt_sigtrap, (uint64_t)esr, pc, lr & 0x0000007FFFFFFFFFULL);
+    darwin_printf4(k_fmt_sigtrap, (uint64_t)esr, pc, lr & 0x0000007FFFFFFFFFULL, x0);
 }
 
 __attribute__((naked)) void sleh_undef_emulate_trampoline(void) {
@@ -2154,7 +2015,8 @@ int mac_syscall_handle_quarantine(const void *uap, int32_t *retval) {
         pol[8] != 'n' || pol[9] != 'e' || pol[10] != '\0') {
         return -1;
     }
-    int32_t call = *(const int32_t *)((const char *)uap + 8);
+    int32_t raw_call = *(const int32_t *)((const char *)uap + 8);
+    uint32_t call = (raw_call < 0) ? (uint32_t)(-(int64_t)raw_call) : (uint32_t)raw_call;
     uint64_t u_arg = *(const uint64_t *)((const char *)uap + 16);
     /*
      * 0xb4: ___qtn_syscall_responsibility_get(pid, &out_pid, &out_flags)
@@ -2255,10 +2117,13 @@ int mac_syscall_handle_quarantine(const void *uap, int32_t *retval) {
      * 0x54 / 0x55: _qtn_proc_init_with_self / _pid (getprocinfo).
      *   Caller pre-zeroes its stack output struct; returning 0 yields a clean
      *   unquarantined qtn_proc_t so iconservicesagent enables quarantine cleanly.
-     * 0x50/0x52/0x58: file/path quarantine queries -> ENOENT ("not quarantined").
+     * 0x50/0x52/0x58: file/path/fd quarantine getinfo -> ENOATTR (93, "not
+     *   quarantined", matching Quarantine.kext _quarantine_getinfo and
+     *   libquarantine.dylib). Returning ENOENT (2) here caused _qtn_file_init_with_path
+     *   to surface NSFileReadNoSuchFileError (breaking Safari .zip auto-open).
      */
     if (call == 0x50 || call == 0x52 || call == 0x58) {
-        return ENOENT;
+        return ENOATTR;
     }
     if (retval) retval[0] = 0;
     return 0;
@@ -2302,7 +2167,8 @@ int cave_identitysvc(void *p, void *uap, int32_t *retval) {
     uint64_t u_msg  = args[1];
 
     if (opcode == 0u /* KAUTH_EXTLOOKUP_REGISTER */ ||
-        opcode == 1u /* KAUTH_EXTLOOKUP_RESULT */) {
+        opcode == 1u /* KAUTH_EXTLOOKUP_RESULT */ ||
+        opcode == 32u /* KAUTH_CLEAR_CACHES */) {
         if (retval) retval[0] = 0;
         return 0;
     }
@@ -2387,6 +2253,29 @@ int ioacc_configure_power_wrap(void *mgr, uint32_t mode) {
                      : "x1", "x2", "x3", "x4", "x5", "x6", "x7",
                        "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
                        "x30", "memory");
-    if ((uint32_t)x0_val == 0x4003u) return 0;
-    return ioacc_configure_power_orig(mgr, mode);
+    /* Skip Port-USB-C@1 (0x4003) while idle/sink OR while IOPM busy > 0 (e.g. wired to a host Mac),
+     * so accessoryd never wedges in uninterruptible sleep (Us) before reaching Port-Smart Connector@1
+     * (0x2002 / Magic Keyboard). Allow mode 3 (VBUS source) once USB-C is not busy (unplugged host). */
+    uint32_t busy = *(const volatile uint32_t *)((const uint8_t *)mgr + 0x4cu) & 0x3ffu;
+    if ((uint32_t)x0_val == 0x4003u && (mode != 3u || busy != 0u)) return 0;
+    int r = ioacc_configure_power_orig(mgr, mode);
+    if (r != 0) return r;
+    return ioacc_configure_power_post(mgr, mode != 1u ? 1u : 0u);
+}
+
+static uint32_t g_corpse_log_cnt;
+
+int diag_corpse_pid_wrap(void *proc) {
+    int pid = diag_corpse_pid_orig(proc);
+    if ((g_corpse_log_cnt++ & 0x3u) == 0u) {
+        const char *u = (const char *)current_thread_upcb();
+        if ((int64_t)(uintptr_t)u < 0 && *(const uint32_t *)u == 0x15u) {
+            darwin_printf4(k_fmt_sigtrap,
+                           (uint64_t)*(const uint32_t *)(u + 0x120u),
+                           *(const uint64_t *)(u + 0x108u),
+                           *(const uint64_t *)(u + 0xf8u) & 0x0000007fffffffffULL,
+                           *(const uint64_t *)(u + 0x118u));
+        }
+    }
+    return pid;
 }

@@ -27,6 +27,14 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
        - _WSDisplayRenderSpaceReferenceToScreenTransform: route rotation==0 to the built-in
          270° (0x10e) matrix so the portrait grape sensor (16012x22924) maps 1:1 onto the
          landscapeRight (2388x1668) display (x'=y, y'=1-x).
+       - __EVGSetMouseLocation: change 1/256.0 (0x3f70000000000000) -> 1.0 (0x3ff0000000000000)
+         so the evg==NULL path (no legacy IOHIDSystem) does not divide cursor coordinates by 256
+         on every pointer event (which snapped the cursor back to (0, 0)).
+  7. TCC.framework (subcache .01):
+       - _tcc_authorization_check_audit_token_with_indirect_object: guard NULL return from
+         _tcc_service_singleton_for_CF_name (iPadOS-only HID TCC services) via a 20-byte cave
+         in subcache .01 trailing padding, returning 0 (denied) instead of crashing inside
+         _tcc_object_encode_to_dictionary.
 """
 
 from __future__ import annotations
@@ -727,6 +735,89 @@ def patch_dsc_dir(
             f_s3.write(struct.pack("<I", new_s3))
         mark_dirty(p_s3, foff_s3, 4)
         print(f"  [OK] SkyLight RefToScreen rot0->270 @ {site3_va:#x}: b.ne {rot270_va:#x} ({new_s3:#010x})")
+
+        # Site 4: __EVGSetMouseLocation — when evg == NULL (no legacy IOHIDSystem), SkyLight skips
+        #         converting (x, y) to 24.8 fixed point (`fcvtzs w20, d9, #8`) yet still multiplies
+        #         by 1/256.0 (0x3f70000000000000) before broadcasting/returning, collapsing the
+        #         cursor back to (0, 0) within 2 pointer events. Since evg is always NULL, scale by 1.0.
+        evg_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight",
+            "__EVGSetMouseLocation",
+            ipsw,
+        )
+        site4_hits = [
+            (va, int(m.group(1)))
+            for va, text in evg_insns
+            if (m := re.match(r"mov\tx(\d+),\s*#0x3f70000000000000$", text))
+        ]
+        if len(site4_hits) != 1:
+            raise LookupError(f"Expected 1 `mov xR, #0x3f70000000000000` in __EVGSetMouseLocation, found {len(site4_hits)}")
+        site4_va, site4_reg = site4_hits[0]
+        p_s4, foff_s4 = _locate_va(subcaches, site4_va)
+        f_s4 = get_fh(p_s4)
+        f_s4.seek(foff_s4)
+        cur_s4 = struct.unpack("<I", f_s4.read(4))[0]
+        exp_s4 = 0xD2E00000 | (0x3F70 << 5) | site4_reg
+        new_s4 = 0xD2E00000 | (0x3FF0 << 5) | site4_reg  # 1.0 (IEEE-754 double)
+        if cur_s4 != new_s4:
+            if cur_s4 != exp_s4:
+                raise AssertionError(f"__EVGSetMouseLocation site4 @ {site4_va:#x}: unexpected {cur_s4:#010x}")
+            f_s4.seek(foff_s4)
+            f_s4.write(struct.pack("<I", new_s4))
+        mark_dirty(p_s4, foff_s4, 4)
+        print(f"  [OK] SkyLight __EVGSetMouseLocation @ {site4_va:#x}: mov x{site4_reg}, #1.0 ({new_s4:#010x})")
+
+        # 7. TCC.framework: guard NULL service in _tcc_authorization_check_audit_token_with_indirect_object.
+        #    When an iPadOS-only HID TCC service name is queried by WindowServer,
+        #    _tcc_service_singleton_for_CF_name returns NULL and _tcc_object_encode_to_dictionary
+        #    crashes dereferencing [x0, #0x18]. Jump to a 5-instruction cave in the trailing zero
+        #    padding of the same subcache's r-x mapping that returns 0 (denied) on NULL without
+        #    allocating credentials/options or sending an XPC message.
+        tcc_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+            "_tcc_authorization_check_audit_token_with_indirect_object",
+            ipsw,
+        )
+        tcc_site_va = tcc_dst_reg = tcc_epilogue_va = None
+        for i in range(len(tcc_insns) - 1):
+            if "_tcc_service_singleton_for_CF_name" in tcc_insns[i][1]:
+                m_mv = re.match(r"mov\tx(\d+),\s*x0$", tcc_insns[i + 1][1])
+                if m_mv:
+                    tcc_site_va = tcc_insns[i + 1][0]
+                    tcc_dst_reg = int(m_mv.group(1))
+                    break
+        for i in range(len(tcc_insns) - 1):
+            if tcc_insns[i][1] == "mov\tx0, x19" and tcc_insns[i + 1][1].startswith("ldp\tx29, x30,"):
+                tcc_epilogue_va = tcc_insns[i + 1][0]
+                break
+        if tcc_site_va is None or tcc_dst_reg is None or tcc_epilogue_va is None:
+            raise LookupError("Could not locate TCC service check site or epilogue")
+        p_tcc, _foff_tcc = _locate_va(subcaches, tcc_site_va)
+        tcc_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_tcc)
+        rx_a, rx_b, rx_fo = next((a, b, fo) for a, b, fo in tcc_maps if a <= tcc_site_va < b)
+        cave_va = rx_b - 0x40
+        cave_fo = rx_fo + (cave_va - rx_a)
+        orig_mov = 0xAA0003E0 | tcc_dst_reg
+        cave_words = [
+            orig_mov,                              # mov  xR, x0
+            0xB4000040 | tcc_dst_reg,              # cbz  xR, +8
+            enc_b(cave_va + 8, tcc_site_va + 4),   # b    ret_normal
+            0xD2800000,                            # mov  x0, #0 (denied)
+            enc_b(cave_va + 16, tcc_epilogue_va),  # b    epilogue
+        ]
+        f_tcc = get_fh(p_tcc)
+        f_tcc.seek(cave_fo)
+        cur_cave = list(struct.unpack(f"<{len(cave_words)}I", f_tcc.read(len(cave_words) * 4)))
+        if cur_cave != cave_words:
+            if any(w != 0 for w in cur_cave):
+                raise AssertionError(f"TCC cave @ {cave_va:#x} in {p_tcc.name} is not zero-initialized")
+            f_tcc.seek(cave_fo)
+            f_tcc.write(struct.pack(f"<{len(cave_words)}I", *cave_words))
+        mark_dirty(p_tcc, cave_fo, len(cave_words) * 4)
+        patch_u32_va(tcc_site_va, orig_mov, enc_b(tcc_site_va, cave_va), "TCC null-service guard")
+        print(f"  [OK] TCC null-service guard        @ {tcc_site_va:#x} -> cave {cave_va:#x} (epilogue {tcc_epilogue_va:#x})")
     finally:
         for fh in handles.values():
             fh.close()

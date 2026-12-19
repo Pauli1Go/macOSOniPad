@@ -256,10 +256,11 @@ for d in Applications Library Users private var etc tmp opt cores home; do
         ln -sfn "/$d" "$TARGET/System/Volumes/Data/$d"
     fi
 done
+mkdir -p "$TARGET/System/Library/AssetsV2" "$TARGET/System/Library/PreinstalledAssetsV2"
 for rel in System/Library/Assets System/Library/PreinstalledAssets System/Library/AssetsV2 \
            System/Library/PreinstalledAssetsV2 System/Library/Caches System/Library/Preferences \
            System/Library/Speech System/Library/CoreServices/CoreTypes.bundle/Contents/Library \
-           usr/local usr/libexec/cups usr/share/snmp AppleInternal pkg; do
+           usr/local usr/libexec/cups usr/share/snmp pkg; do
     if [ -e "$TARGET/$rel" ]; then
         mkdir -p "$TARGET/System/Volumes/Data/$(dirname "$rel")"
         ln -sfn "/$rel" "$TARGET/System/Volumes/Data/$rel"
@@ -311,14 +312,39 @@ ln -sfn ../Volumes/Preboot/Cryptexes/OS/System/Library/dyld "$TARGET/System/Libr
 # --- Install stock-launchd-compatible helpers (ZERO DYLD_INSERT_LIBRARIES!) ---
 echo "[5/9] Installing apfs_boot_util, absentd, and set_default_audio (keeping stock unmodified /sbin/launchd as PID 1)..."
 install -m 755 "$REPO/out/shims/absentd" "$TARGET/usr/local/libexec/absentd"
-mkdir -p "$TARGET/usr/local/bin"
+mkdir -p "$TARGET/usr/local/bin" "$TARGET/usr/local/lib"
+TRANSPLANTED_DIR="$SCRATCH_DIR/transplanted"
+mkdir -p "$TRANSPLANTED_DIR"
 install -m 755 "$REPO/out/shims/set_default_audio" "$TARGET/usr/local/bin/set_default_audio"
+install -m 755 "$REPO/out/shims/mt_probe" "$TARGET/usr/local/bin/mt_probe"
+install -m 755 "$REPO/out/shims/smc_dump" "$TARGET/usr/local/bin/smc_dump"
+install -m 755 "$REPO/out/shims/ipad_buttond" "$TARGET/usr/local/bin/ipad_buttond"
+install -m 755 "$REPO/out/shims/awc_enable" "$TARGET/usr/local/bin/awc_enable"
+install -m 755 "$REPO/out/shims/pencil_pair" "$TARGET/usr/local/bin/pencil_pair"
+install -m 755 "$REPO/out/shims/pencil_hid_bridge" "$TARGET/usr/local/bin/pencil_hid_bridge"
+install -m 755 "$REPO/out/shims/libbt_btsync.dylib" "$TARGET/usr/local/lib/libbt_btsync.dylib"
+install -m 755 "$REPO/out/shims/libbtleserver_stub.dylib" "$TARGET/usr/local/lib/libbtleserver_stub.dylib"
+if [ -f "$REPO/out/shims/cameracaptured_h10" ]; then
+    install -m 755 "$REPO/out/shims/cameracaptured_h10" "$TARGET/usr/local/bin/cameracaptured_h10"
+    cp "$REPO/out/shims/cameracaptured_h10" "$TRANSPLANTED_DIR/cameracaptured_h10"
+fi
+if [ -f "$REPO/out/shims/libAppleCVHWA_ipad.dylib" ]; then
+    install -m 755 "$REPO/out/shims/libAppleCVHWA_ipad.dylib" "$TARGET/usr/local/lib/libAppleCVHWA_ipad.dylib"
+    cp "$REPO/out/shims/libAppleCVHWA_ipad.dylib" "$TRANSPLANTED_DIR/libAppleCVHWA_ipad.dylib"
+fi
+
+VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-single}"
+CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-symlink}"
 
 APFS_BU="$TARGET/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util"
-if [ -f "$APFS_BU" ] && [ ! -f "${APFS_BU}.orig" ]; then
-    mv "$APFS_BU" "${APFS_BU}.orig"
+if [ "$VOLUME_LAYOUT" != "split" ]; then
+    if [ -f "$APFS_BU" ] && [ ! -f "${APFS_BU}.orig" ]; then
+        mv "$APFS_BU" "${APFS_BU}.orig"
+    fi
+    install -m 755 "$REPO/out/shims/apfs_boot_util" "$APFS_BU"
+else
+    echo "  [*] Split-volume mode: preserving stock macOS apfs_boot_util"
 fi
-install -m 755 "$REPO/out/shims/apfs_boot_util" "$APFS_BU"
 
 # Ensure stock /sbin/launchd is untouched (restore if a previous run installed launchd_wrapper)
 if [ -f "$TARGET/sbin/launchd.real" ]; then
@@ -326,10 +352,16 @@ if [ -f "$TARGET/sbin/launchd.real" ]; then
 fi
 rm -f "$TARGET/usr/local/lib/libmacos_compat.dylib" "$TARGET/Library/LaunchDaemons/local.a12z.compat-env.plist" "$TARGET/Library/LaunchDaemons/local.macosonipad.compat-env.plist"
 
-for d in \
-    "$TARGET/usr/libexec/mobileactivationd" \
-    "$TARGET/System/Library/PrivateFrameworks/MobileActivation.framework/Support/mobactivationd" \
-    "$TARGET/usr/libexec/cryptexd"; do
+ABSENT_DAEMONS=(
+    "$TARGET/usr/libexec/mobileactivationd"
+    "$TARGET/System/Library/PrivateFrameworks/MobileActivation.framework/Support/mobactivationd"
+)
+if [ "$CRYPTEX_MODE" != "native" ]; then
+    ABSENT_DAEMONS+=("$TARGET/usr/libexec/cryptexd")
+else
+    echo "  [*] Native Cryptex mode: preserving stock macOS /usr/libexec/cryptexd"
+fi
+for d in "${ABSENT_DAEMONS[@]}"; do
     if [ -f "$d" ] && [ ! -f "${d}.orig" ]; then
         mv "$d" "${d}.orig"
         cp "$TARGET/usr/local/libexec/absentd" "$d"
@@ -423,6 +455,252 @@ extract_and_retag "/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle
 /usr/bin/codesign -f -s - --timestamp=none "$TARGET/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle" >/dev/null 2>&1
 cp "$TARGET/System/Library/Extensions/AGXGPURawCounterBundleG9G12.bundle/AGXGPURawCounterBundleG9G12" "$RETAG_CACHE/AGXGPURawCounterBundleG9G12"
 
+# 6d. H10ISP camera stack (H10ISP.mediacapture, H10ISPServices.framework, applecamerad.ipad)
+#     and retagged BuiltinAudioPlugin.driver + J417 media configs
+echo "[6d] Staging H10ISP camera stack, BuiltinAudioPlugin.driver, and J417 media configs..."
+extract_and_retag "/System/Library/MediaCapture/H10ISP.mediacapture" \
+                  "H10ISP.mediacapture" \
+                  "$TARGET/System/Library/MediaCapture/H10ISP.mediacapture" \
+                  --replace-dylib "/System/Library/PrivateFrameworks/AppleCVHWA.framework/AppleCVHWA=/usr/local/lib/libAppleCVHWA_ipad.dylib" \
+                  --weaken-dylib "/System/Library/PrivateFrameworks/JasperDepth.framework/JasperDepth"
+/usr/bin/codesign -f -s - --timestamp=none "$TARGET/System/Library/MediaCapture/H10ISP.mediacapture" >/dev/null 2>&1
+cp "$TARGET/System/Library/MediaCapture/H10ISP.mediacapture" "$TRANSPLANTED_DIR/H10ISP.mediacapture"
+
+H10S_DST="$TARGET/System/Library/PrivateFrameworks/H10ISPServices.framework"
+rm -rf "$H10S_DST"
+mkdir -p "$H10S_DST/Versions/A"
+extract_and_retag "/System/Library/PrivateFrameworks/H10ISPServices.framework/H10ISPServices" \
+                  "H10ISPServices" \
+                  "$H10S_DST/Versions/A/H10ISPServices"
+/usr/bin/codesign -f -s - --timestamp=none "$H10S_DST/Versions/A/H10ISPServices" >/dev/null 2>&1
+ln -sfn A "$H10S_DST/Versions/Current"
+ln -sfn Versions/Current/H10ISPServices "$H10S_DST/H10ISPServices"
+cp "$H10S_DST/Versions/A/H10ISPServices" "$TRANSPLANTED_DIR/H10ISPServices"
+
+if [ ! -f "$TRANSPLANTED_DIR/applecamerad.ipad" ] && [ -f "$IPAD_MNT/usr/libexec/applecamerad" ]; then
+    CAM_TMP="$(mktemp -d)"
+    cp "$IPAD_MNT/usr/libexec/applecamerad" "$CAM_TMP/applecamerad"
+    codesign -d --entitlements ":-" "$CAM_TMP/applecamerad" > "$CAM_TMP/ent.plist" 2>/dev/null || true
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" -o "$TRANSPLANTED_DIR/applecamerad.ipad" "$CAM_TMP/applecamerad"
+    if [ -s "$CAM_TMP/ent.plist" ]; then
+        /usr/bin/codesign -f -s - --timestamp=none --entitlements "$CAM_TMP/ent.plist" "$TRANSPLANTED_DIR/applecamerad.ipad" >/dev/null 2>&1
+    else
+        /usr/bin/codesign -f -s - --timestamp=none "$TRANSPLANTED_DIR/applecamerad.ipad" >/dev/null 2>&1
+    fi
+    rm -rf "$CAM_TMP"
+fi
+if [ -f "$TRANSPLANTED_DIR/applecamerad.ipad" ]; then
+    install -m 755 "$TRANSPLANTED_DIR/applecamerad.ipad" "$TARGET/usr/local/bin/applecamerad.ipad"
+fi
+
+if [ -d "$IPAD_MNT/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver" ]; then
+    BAP_DST="$TARGET/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver"
+    rm -rf "$BAP_DST"
+    mkdir -p "$BAP_DST/Contents/MacOS"
+    cp "$IPAD_MNT/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver/Info.plist" "$BAP_DST/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleSupportedPlatforms:0 MacOSX" "$BAP_DST/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Set :DTPlatformName macosx" "$BAP_DST/Contents/Info.plist" 2>/dev/null || true
+    if [ ! -f "$TRANSPLANTED_DIR/BuiltinAudioPlugin" ]; then
+        BAP_TMP="$(mktemp -d)"
+        cp "$IPAD_MNT/System/Library/Audio/Plug-Ins/HAL/BuiltinAudioPlugin.driver/BuiltinAudioPlugin" "$BAP_TMP/BuiltinAudioPlugin"
+        "$PYTHON" "$REPO/tools/retag_macos_macho.py" -o "$TRANSPLANTED_DIR/BuiltinAudioPlugin" "$BAP_TMP/BuiltinAudioPlugin"
+        rm -rf "$BAP_TMP"
+    fi
+    install -m 755 "$TRANSPLANTED_DIR/BuiltinAudioPlugin" "$BAP_DST/Contents/MacOS/BuiltinAudioPlugin"
+    /usr/bin/codesign -f -s - --timestamp=none "$BAP_DST" >/dev/null 2>&1
+    cp "$BAP_DST/Contents/MacOS/BuiltinAudioPlugin" "$TRANSPLANTED_DIR/BuiltinAudioPlugin"
+fi
+
+"$PYTHON" "$REPO/tools/patch_media_configs.py" \
+    --target "$TARGET" \
+    --ipad-root "$IPAD_MNT" \
+    --transplanted-dir "$TRANSPLANTED_DIR"
+
+# 6e. Apple Pencil 2 OOB Bluetooth pairing (CoreAccessories plugins + frameworks)
+echo "[6e] Staging Apple Pencil 2 OOB Bluetooth pairing plugins (Platform-Bluetooth, OOBBTPairing-iOS)..."
+IAP2_DST="$TARGET/System/Library/PrivateFrameworks/AccessoryiAP2Shim.framework"
+rm -rf "$IAP2_DST"
+mkdir -p "$IAP2_DST/Versions/A"
+install -m 755 "$REPO/out/shims/AccessoryiAP2Shim" "$IAP2_DST/Versions/A/AccessoryiAP2Shim"
+ln -sfn A "$IAP2_DST/Versions/Current"
+ln -sfn Versions/Current/AccessoryiAP2Shim "$IAP2_DST/AccessoryiAP2Shim"
+
+OOBF_DST="$TARGET/System/Library/PrivateFrameworks/AccessoryOOBBTPairing.framework"
+rm -rf "$OOBF_DST"
+mkdir -p "$OOBF_DST/Versions/A"
+extract_and_retag "/System/Library/PrivateFrameworks/AccessoryOOBBTPairing.framework/AccessoryOOBBTPairing" \
+                  "AccessoryOOBBTPairing" \
+                  "$OOBF_DST/Versions/A/AccessoryOOBBTPairing"
+/usr/bin/codesign -f -s - --timestamp=none "$OOBF_DST/Versions/A/AccessoryOOBBTPairing" >/dev/null 2>&1
+ln -sfn A "$OOBF_DST/Versions/Current"
+ln -sfn Versions/Current/AccessoryOOBBTPairing "$OOBF_DST/AccessoryOOBBTPairing"
+cp "$OOBF_DST/Versions/A/AccessoryOOBBTPairing" "$TRANSPLANTED_DIR/AccessoryOOBBTPairing"
+
+PBT_DST="$TARGET/System/Library/CoreAccessories/PlugIns/Platform/Platform-Bluetooth.platform"
+rm -rf "$PBT_DST"
+mkdir -p "$PBT_DST/Contents/MacOS"
+extract_and_retag "/System/Library/CoreAccessories/PlugIns/Platform/Platform-Bluetooth.platform/Platform-Bluetooth" \
+                  "Platform-Bluetooth" \
+                  "$PBT_DST/Contents/MacOS/Platform-Bluetooth"
+cat > "$PBT_DST/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Platform-Bluetooth</string>
+  <key>CFBundleIdentifier</key><string>com.apple.accessories.platform.bluetooth</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>Platform-Bluetooth</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>27.3</string>
+  <key>NSPrincipalClass</key><string>ACCPlatformPluginBluetooth</string>
+</dict></plist>
+PLIST
+/usr/bin/codesign -f -s - --timestamp=none "$PBT_DST/Contents/MacOS/Platform-Bluetooth" >/dev/null 2>&1
+cp "$PBT_DST/Contents/MacOS/Platform-Bluetooth" "$TRANSPLANTED_DIR/Platform-Bluetooth"
+
+OOBP_DST="$TARGET/System/Library/CoreAccessories/PlugIns/Features/OOBBTPairing-iOS.feature"
+rm -rf "$OOBP_DST"
+mkdir -p "$OOBP_DST/Contents/MacOS"
+extract_and_retag "/System/Library/CoreAccessories/PlugIns/Features/OOBBTPairing-iOS.feature/OOBBTPairing-iOS" \
+                  "OOBBTPairing-iOS" \
+                  "$OOBP_DST/Contents/MacOS/OOBBTPairing-iOS"
+cat > "$OOBP_DST/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>OOBBTPairing-iOS</string>
+  <key>CFBundleIdentifier</key><string>com.apple.accessories.features.oobbtpairing</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>OOBBTPairing-iOS</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>27.3</string>
+  <key>NSPrincipalClass</key><string>ACCOOBBTPairingFeaturePlugin</string>
+</dict></plist>
+PLIST
+/usr/bin/codesign -f -s - --timestamp=none "$OOBP_DST/Contents/MacOS/OOBBTPairing-iOS" >/dev/null 2>&1
+cp "$OOBP_DST/Contents/MacOS/OOBBTPairing-iOS" "$TRANSPLANTED_DIR/OOBBTPairing-iOS"
+
+if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.accessoryd.plist" ]; then
+    /usr/libexec/PlistBuddy -c "Add :MachServices:com.apple.accessories.oobbtpairing bool true" \
+        "$TARGET/System/Library/LaunchDaemons/com.apple.accessoryd.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :MachServices:com.apple.accessories.blepairing bool true" \
+        "$TARGET/System/Library/LaunchDaemons/com.apple.accessoryd.plist" 2>/dev/null || true
+fi
+
+BLEF_DST="$TARGET/System/Library/PrivateFrameworks/AccessoryBLEPairing.framework"
+rm -rf "$BLEF_DST"
+mkdir -p "$BLEF_DST/Versions/A"
+extract_and_retag "/System/Library/PrivateFrameworks/AccessoryBLEPairing.framework/AccessoryBLEPairing" \
+                  "AccessoryBLEPairing" \
+                  "$BLEF_DST/Versions/A/AccessoryBLEPairing"
+/usr/bin/codesign -f -s - --timestamp=none "$BLEF_DST/Versions/A/AccessoryBLEPairing" >/dev/null 2>&1
+ln -sfn A "$BLEF_DST/Versions/Current"
+ln -sfn Versions/Current/AccessoryBLEPairing "$BLEF_DST/AccessoryBLEPairing"
+cp "$BLEF_DST/Versions/A/AccessoryBLEPairing" "$TRANSPLANTED_DIR/AccessoryBLEPairing"
+
+BLEP_DST="$TARGET/System/Library/CoreAccessories/PlugIns/Features/BLEPairing-iOS.feature"
+rm -rf "$BLEP_DST"
+mkdir -p "$BLEP_DST/Contents/MacOS"
+extract_and_retag "/System/Library/CoreAccessories/PlugIns/Features/BLEPairing-iOS.feature/BLEPairing-iOS" \
+                  "BLEPairing-iOS" \
+                  "$BLEP_DST/Contents/MacOS/BLEPairing-iOS"
+cat > "$BLEP_DST/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>BLEPairing-iOS</string>
+  <key>CFBundleIdentifier</key><string>com.apple.accessories.features.blepairing</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>BLEPairing-iOS</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>27.3</string>
+  <key>NSPrincipalClass</key><string>ACCBLEPairingFeaturePlugin</string>
+</dict></plist>
+PLIST
+/usr/bin/codesign -f -s - --timestamp=none "$BLEP_DST/Contents/MacOS/BLEPairing-iOS" >/dev/null 2>&1
+cp "$BLEP_DST/Contents/MacOS/BLEPairing-iOS" "$TRANSPLANTED_DIR/BLEPairing-iOS"
+
+# 6f. Apple Pencil 2 runtime stack (BTLEServer, bluetoothd BTSync dylib, HID plugins)
+echo "[6f] Staging Apple Pencil 2 runtime (BTLEServer, bluetoothd BTSync, HID plugins)..."
+if [ -f "$IPAD_MNT/usr/sbin/BTLEServer" ]; then
+    if [ -f "$TARGET/usr/sbin/BTLEServer" ] && [ ! -f "$TARGET/usr/sbin/BTLEServer.macos.bak" ]; then
+        cp -p "$TARGET/usr/sbin/BTLEServer" "$TARGET/usr/sbin/BTLEServer.macos.bak"
+    fi
+    BTLES_ENT="$(mktemp)"
+    /usr/bin/codesign -d --entitlements :- "$IPAD_MNT/usr/sbin/BTLEServer" 2>/dev/null \
+        | awk '/<\?xml/{p=1} p' > "$BTLES_ENT" || true
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" \
+        --replace-dylib "/System/Library/PrivateFrameworks/AssistantServices.framework/AssistantServices=/System/Library/PrivateFrameworks/AssistantServices.framework/Versions/A/AssistantServices" \
+        --replace-dylib "/System/Library/PrivateFrameworks/CoreAccessories.framework/CoreAccessories=/System/Library/PrivateFrameworks/CoreAccessories.framework/Versions/A/CoreAccessories" \
+        --replace-dylib "/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth=/System/Library/Frameworks/CoreBluetooth.framework/Versions/A/CoreBluetooth" \
+        --replace-dylib "/System/Library/PrivateFrameworks/CoreUARP.framework/CoreUARP=/System/Library/PrivateFrameworks/CoreUARP.framework/Versions/A/CoreUARP" \
+        --replace-dylib "/System/Library/PrivateFrameworks/HID.framework/HID=/System/Library/PrivateFrameworks/HID.framework/Versions/A/HID" \
+        --replace-dylib "/System/Library/PrivateFrameworks/UARPKit.framework/UARPKit=/System/Library/PrivateFrameworks/UARPKit.framework/Versions/A/UARPKit" \
+        --replace-dylib "/System/Library/PrivateFrameworks/IAPAuthentication.framework/IAPAuthentication=/System/Library/PrivateFrameworks/MFiAuthentication.framework/Versions/A/MFiAuthentication" \
+        --replace-dylib "/System/Library/PrivateFrameworks/BulletinBoard.framework/BulletinBoard=/usr/local/lib/libbtleserver_stub.dylib" \
+        --replace-dylib "/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience=/usr/local/lib/libbtleserver_stub.dylib" \
+        --replace-dylib "/System/Library/PrivateFrameworks/StudyLog.framework/StudyLog=/usr/local/lib/libbtleserver_stub.dylib" \
+        --replace-dylib "/System/Library/PrivateFrameworks/VisualVoicemail.framework/VisualVoicemail=/usr/local/lib/libbtleserver_stub.dylib" \
+        -o "$TARGET/usr/sbin/BTLEServer" "$IPAD_MNT/usr/sbin/BTLEServer"
+    if [ -s "$BTLES_ENT" ]; then
+        /usr/bin/codesign -f -s - --timestamp=none -i com.apple.BTLEServer --entitlements "$BTLES_ENT" "$TARGET/usr/sbin/BTLEServer" >/dev/null 2>&1
+    else
+        /usr/bin/codesign -f -s - --timestamp=none -i com.apple.BTLEServer "$TARGET/usr/sbin/BTLEServer" >/dev/null 2>&1
+    fi
+    rm -f "$BTLES_ENT"
+    chmod 755 "$TARGET/usr/sbin/BTLEServer"
+    cp "$TARGET/usr/sbin/BTLEServer" "$TRANSPLANTED_DIR/BTLEServer.ipad"
+fi
+
+# Inject libbt_btsync.dylib into com.apple.bluetoothd.plist (preserves untouched /usr/sbin/bluetoothd cdhash)
+BTD_PLIST="$TARGET/System/Library/LaunchDaemons/com.apple.bluetoothd.plist"
+if [ -f "$BTD_PLIST" ]; then
+    /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$BTD_PLIST" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:DYLD_INSERT_LIBRARIES /usr/local/lib/libbt_btsync.dylib" "$BTD_PLIST" 2>/dev/null || \
+        /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:DYLD_INSERT_LIBRARIES string /usr/local/lib/libbt_btsync.dylib" "$BTD_PLIST"
+fi
+
+# Stage retagged iPadOS Apple Pencil HID plugins (DM service plugin + session filters)
+stage_ipad_hid_plugin() {
+    local rel_sub="$1" name="$2"
+    local src_dir="$IPAD_MNT/System/Library/HIDPlugins/$rel_sub/${name}.plugin"
+    local dst_dir="$TARGET/System/Library/HIDPlugins/$rel_sub/${name}.plugin"
+    [ -f "$src_dir/$name" ] || return 0
+    rm -rf "$dst_dir"
+    mkdir -p "$dst_dir/Contents/MacOS"
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" -o "$dst_dir/Contents/MacOS/$name" "$src_dir/$name"
+    cp "$src_dir/Info.plist" "$dst_dir/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleSupportedPlatforms" "$dst_dir/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms array" "$dst_dir/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleSupportedPlatforms:0 string MacOSX" "$dst_dir/Contents/Info.plist"
+    if [ "$name" = "ApplePencilDMServicePlugin" ]; then
+        # Bypass iOS-only guard branch (tbz w0, #0, +0xb4 -> tbz w0, #0, +0xffcc) when binding Pencil DM service on macOS
+        "$PYTHON" - "$dst_dir/Contents/MacOS/$name" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+b = bytearray(p.read_bytes())
+if len(b) > 0x4a24 and b[0x4a20:0x4a24] == bytes.fromhex("a0050036"):
+    b[0x4a20:0x4a24] = bytes.fromhex("60fe0736")
+    p.write_bytes(b)
+PY
+    fi
+    /usr/bin/codesign -f -s - --timestamp=none "$dst_dir/Contents/MacOS/$name" >/dev/null 2>&1
+    cp "$dst_dir/Contents/MacOS/$name" "$TRANSPLANTED_DIR/$name"
+}
+stage_ipad_hid_plugin "ServicePlugins" "ApplePencilDMServicePlugin"
+stage_ipad_hid_plugin "SessionFilters" "ApplePencilSessionFilter"
+stage_ipad_hid_plugin "SessionFilters" "SyncAgentMultitouchSessionFilter"
+
 # --- Transplant 24C69 BCM4378B1 DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware ---
 echo "[7/9] Transplanting 24C69 BCM4378B1 DriverKit-AppleBCMWLAN.dext, Wi-Fi & Bluetooth firmware..."
 IPAD_WLAN_DEXT="$IPAD_MNT/System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext"
@@ -448,6 +726,41 @@ if [ -d "$IPAD_MNT/usr/share/firmware/bluetooth" ]; then
         [ -f "$bt" ] || continue
         cp "$bt" "$TARGET/usr/share/firmware/bluetooth/"
     done
+fi
+# Stage retagged iPadOS BlueTool (carries MulanA/MulanB BCM4378B1 PCIe firmware scripts)
+# into /usr/local/bin/BlueTool.ipad while keeping stock /usr/sbin/BlueTool and bluetoothd untouched.
+if [ ! -f "$RETAG_CACHE/BlueTool.ipad" ] && [ -f "$IPAD_MNT/usr/sbin/BlueTool" ]; then
+    BT_TMP="$(mktemp -d)"
+    cp "$IPAD_MNT/usr/sbin/BlueTool" "$BT_TMP/BlueTool"
+    codesign -d --entitlements ":-" "$BT_TMP/BlueTool" > "$BT_TMP/ent.plist" 2>/dev/null || true
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" "$BT_TMP/BlueTool" "$RETAG_CACHE/BlueTool.ipad"
+    if [ -s "$BT_TMP/ent.plist" ]; then
+        codesign -f -s - --timestamp=none --entitlements "$BT_TMP/ent.plist" "$RETAG_CACHE/BlueTool.ipad"
+    else
+        codesign -f -s - --timestamp=none "$RETAG_CACHE/BlueTool.ipad"
+    fi
+    rm -rf "$BT_TMP"
+fi
+if [ -f "$RETAG_CACHE/BlueTool.ipad" ]; then
+    install -m 755 "$RETAG_CACHE/BlueTool.ipad" "$TARGET/usr/local/bin/BlueTool.ipad"
+    cat > "$TARGET/Library/LaunchDaemons/com.macosonipad.bluetool.plist" <<'BT_PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.macosonipad.bluetool</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/BlueTool.ipad</string>
+        <string>-F</string>
+        <string>boot</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+BT_PLIST
+    chmod 644 "$TARGET/Library/LaunchDaemons/com.macosonipad.bluetool.plist"
+    maybe_chown root:wheel "$TARGET/Library/LaunchDaemons/com.macosonipad.bluetool.plist"
 fi
 
 # Transplant 24C65 A12Z board audio DSP tunings (J417/J418 11" & J420/J421 12.9") for AppleHawkingAudio
@@ -748,9 +1061,35 @@ cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
     <true/>
     <key>com.apple.endpointsecurity.endpointsecurityd</key>
     <true/>
+    <!-- Crashes on single-volume layout (POBaseSystemSupport: Unable to get system volume len: -1),
+         hanging Safari SOAuthorizationCoordinator::canPerformAuthorizationWithURL on every navigation -->
+    <key>com.apple.AppSSODaemon</key>
+    <true/>
+    <!-- Suppresses erroneous "Your Mac has been updated to 27.3" banner on every boot
+         (softwareupdated is disabled) -->
+    <key>com.apple.SoftwareUpdateNotificationManager</key>
+    <true/>
+    <!-- Leaves com.apple.OSIntelligence.charging (managed=1) unchecked-in on iPad8,9,
+         deadlocking dasd systemBudgetManagement and hanging Photos/photolibraryd/etc. -->
+    <key>com.apple.ospredictiond</key>
+    <true/>
+    <!-- Requires EndpointSecurity (disabled above + es_disable=1); exit-1 crash-loops without it -->
+    <key>com.apple.security.xprotectd</key>
+    <true/>
 </dict>
 </plist>
 PLIST
+
+if [ "$VOLUME_LAYOUT" != "split" ]; then
+    # mds aborts on single-volume layout (MDSDiskStorePolicy.m:609: Expected boot data disk
+    # to be non-null). While launchd holds its Mach port open during SIGABRT throttling, every
+    # sync XPC call (Finder MDQueryExecute, TextEdit DS_CFURLSetTagProperty, Preview
+    # MDItemCreateWithURL) hangs for minutes.
+    for _mds_svc in com.apple.metadata.mds com.apple.metadata.mds.index com.apple.metadata.mds.scan com.apple.metadata.mds.spindump com.apple.metadata.mds.stores; do
+        /usr/libexec/PlistBuddy -c "Add :${_mds_svc} bool true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :${_mds_svc} true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist"
+    done
+fi
 
 # Stage persistent root SBU UART shell (/bin/dash -i on /dev/console) via BTM LaunchDaemons
 # (macOS 27.3 launchd auto-bootstraps /private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons;
@@ -818,6 +1157,125 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.audio.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.audio.plist"
 
+# Stage H10ISP camera daemons (retagged iPadOS applecamerad + multi-camera CMIO extension shim)
+if [ -f "$TARGET/usr/local/bin/applecamerad.ipad" ]; then
+    cat > "$BTM_LD_DIR/com.macosonipad.applecamerad.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.applecamerad</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/applecamerad.ipad</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.applecamerad</key><true/>
+    </dict>
+</dict>
+</plist>
+PLIST
+    maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.applecamerad.plist"
+    chmod 644 "$BTM_LD_DIR/com.macosonipad.applecamerad.plist"
+fi
+
+if [ -f "$TARGET/usr/local/bin/cameracaptured_h10" ]; then
+    cat > "$BTM_LD_DIR/com.macosonipad.cameracaptured.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.cameracaptured</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/cameracaptured_h10</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardErrorPath</key>
+    <string>/tmp/cameracaptured_h10.err</string>
+    <key>POSIXSpawnType</key>
+    <string>Interactive</string>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.cameracaptured</key><true/>
+    </dict>
+    <key>LaunchEvents</key>
+    <dict>
+        <key>com.apple.cmio.registerassistantservice.system-extensions.matching</key>
+        <dict>
+            <key>com.apple.cameracaptured</key>
+            <dict>
+                <key>CMIOExtensionBundleIdentifier</key>
+                <string>com.apple.cameracaptured</string>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>
+PLIST
+    maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.cameracaptured.plist"
+    chmod 644 "$BTM_LD_DIR/com.macosonipad.cameracaptured.plist"
+fi
+
+# Stage Volume Up + Power screenshot daemon (disabled during hardware bringup: v2's early-boot
+# IOHIDEventSystemClientCopyServices call can trip a TCC NULL deref in WindowServer before tccd
+# is ready; re-enable after bringup once startup is gated on tccd).
+cat > "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.ipad-buttond</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/ipad_buttond</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/ipad_buttond.log</string>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
+
+# Stage Magic Mouse acceleration workaround (iPadOS IOHIDFamily omits IOHIDSystem, so
+# WindowServer leaves HIDMouseAcceleration/HIDMouseScrollAcceleration NULL at boot)
+cat > "$BTM_LD_DIR/com.macosonipad.hid-accel.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.hid-accel</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>i=0; while [ "$i" -lt 120 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/bin/hidutil property --set '{"HIDMouseAcceleration":45056,"HIDMouseScrollAcceleration":20480}' &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; i=$((i+1)); sleep 0.5; done; exit 0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.hid-accel.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.hid-accel.plist"
+
 # Stage Day-1 touch-mode enabler (MultitouchHID.plugin boots in detection mode 255 until an
 # Admin HID client sets InputDetectionMode=0)
 cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
@@ -831,7 +1289,7 @@ cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>i=0; while [ "$i" -lt 60 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/local/bin/mt_probe --touch-mode 0 2&gt;/dev/null | grep -q "InputDetectionMode=0 -&gt; 1"; then exit 0; fi; i=$((i+1)); sleep 1; done; exit 0</string>
+        <string>i=0; while [ "$i" -lt 300 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/local/bin/mt_probe --touch-mode 0 2&gt;/dev/null | grep -q "InputDetectionMode=0 -&gt; 1"; then exit 0; fi; i=$((i+1)); sleep 0.2; done; exit 0</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -840,6 +1298,52 @@ cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
+
+# Stage Apple Pencil 2 Scorpius magnetic charging / OOB pairing enabler (runs once at boot)
+cat > "$BTM_LD_DIR/com.macosonipad.awc-enable.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.awc-enable</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>i=0; while [ "$i" -lt 120 ]; do if /usr/local/bin/awc_enable &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; i=$((i+1)); sleep 0.5; done; exit 0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.awc-enable.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.awc-enable.plist"
+
+# Stage Apple Pencil 2 virtual HID Pen bridge (Z2 0x0D:0x20 + BLE Force 0xFF00:0x11 -> standard HID Pen)
+cat > "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.pencil-bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/pencil_hid_bridge</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/var/log/pencil_hid_bridge.log</string>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist"
 
 # Expose /usr/standalone/firmware under /System/Volumes/iSCPreboot/<UUID>/boot/<SHA384(IM4M)>
 # so aidearlyboot finds personalized FUD/Multitouch.img4 via /chosen/boot-objects-path.

@@ -221,6 +221,165 @@ def patch_amfi_map_jit(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find MAP_JIT tbnz prologue before {xrefs[0]:#x}")
 
 
+def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
+    """Permit macOS MAP_JIT in PPL pmap_cs_associate_internal_options and pmap_set_jit_entitled_internal.
+
+    iPadOS PPL gates both JIT region association (PPL call 0x2c) and
+    `pmap->wx_allowed` / APRR_EL0 toggle enablement (PPL call 0x24) on iOS-only
+    entitlements (`dynamic-codesigning` or `com.apple.developer.cs.allow-jit`).
+    macOS runtimes (including WebKit.WebContent, which carries
+    `com.apple.security.cs.allow-jit`, and unentitled JSC/osascript) lack both,
+    so `pmap_cs_associate_internal_options` returns KERN_PROTECTION_FAILURE (2)
+    and `vm_map_entry_associate_code_signature` strips VM_PROT_EXECUTE from both
+    cur_protection and max_protection (`& ~0x440`), turning `MAP_JIT` into
+    `rw-/rw-` and faulting with IABT_EL0 on the first JIT branch.
+    """
+    ppl_seg = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+
+    def _find_ppl_adrp_add(str_va: int) -> list[int]:
+        out: list[int] = []
+        for off in range(0, ppl_seg.filesize - 4, 4):
+            va = ppl_seg.vmaddr + off
+            w0 = fk.read_u32(va)
+            if (w0 & 0x9F000000) != 0x90000000:
+                continue
+            rd = w0 & 0x1F
+            w1 = fk.read_u32(va + 4)
+            if (w1 & 0xFFC00000) != 0x91000000 or ((w1 >> 5) & 0x1F) != rd:
+                continue
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            if ((va & ~0xFFF) + (imm << 12)) + ((w1 >> 10) & 0xFFF) == str_va:
+                out.append(va)
+        return out
+
+    dev_jit_str = fk.find_cstring(b"com.apple.developer.cs.allow-jit\x00", "com.apple.kernel")
+    dev_jit_xrefs = _find_ppl_adrp_add(dev_jit_str)
+
+    # 1. pmap_cs_associate_internal_options: NOP `cbz w0, fail_prot` after the 2nd entitlement check.
+    assoc_str = fk.find_cstring(b"pmap_cs_associate_internal_options\x00", "com.apple.kernel")
+    assoc_xrefs = _find_ppl_adrp_add(assoc_str)
+    if len(assoc_xrefs) != 1:
+        raise LookupError(f"Expected 1 __PPLTEXT xref to pmap_cs_associate_internal_options, got {len(assoc_xrefs)}")
+    assoc_anchor = assoc_xrefs[0]
+    assoc_jit = [x for x in dev_jit_xrefs if 0x80 <= (x - assoc_anchor) <= 0x300]
+    if len(assoc_jit) != 1:
+        raise LookupError(f"Expected 1 allow-jit xref in pmap_cs_associate_internal_options, got {len(assoc_jit)}")
+    patched_assoc = False
+    for off in range(0x10, 0x28, 4):
+        va = assoc_jit[0] + off
+        w_bl, w_cbz = fk.read_u32(va), fk.read_u32(va + 4)
+        if (w_bl & 0xFC000000) == 0x94000000 and (w_cbz & 0xFF00001F) == 0x34000000:
+            disp = (w_cbz >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            tgt = va + 4 + (disp << 2)
+            # Target returns KERN_PROTECTION_FAILURE (2): `mov wR, #2`
+            if (fk.read_u32(tgt) & 0xFFFFFFE0) == 0x52800040:
+                fk.patch_u32(
+                    "ppl.pmap_cs_associate_jit",
+                    va + 4,
+                    NOP,
+                    expected_insn=w_cbz,
+                    note="Allow macOS MAP_JIT association in pmap_cs without iOS dynamic-codesigning/developer allow-jit",
+                )
+                patched_assoc = True
+                break
+    if not patched_assoc:
+        raise LookupError(f"Could not find cbz w0 after allow-jit check in pmap_cs_associate @ {assoc_jit[0]:#x}")
+
+    # 2. pmap_set_jit_entitled_internal: NOP `tbnz wR, #0, skip` so pmap->wx_allowed (APRR_EL0) is set.
+    ent_str = fk.find_cstring(b"pmap_set_jit_entitled_internal\x00", "com.apple.kernel")
+    ent_xrefs = _find_ppl_adrp_add(ent_str)
+    if len(ent_xrefs) != 1:
+        raise LookupError(f"Expected 1 __PPLTEXT xref to pmap_set_jit_entitled_internal, got {len(ent_xrefs)}")
+    ent_anchor = ent_xrefs[0]
+    ent_jit = [x for x in dev_jit_xrefs if 0x10 <= (x - ent_anchor) <= 0x80]
+    if len(ent_jit) != 1:
+        raise LookupError(f"Expected 1 allow-jit xref in pmap_set_jit_entitled_internal, got {len(ent_jit)}")
+    patched_ent = False
+    for off in range(0x10, 0x28, 4):
+        va = ent_jit[0] + off
+        w_bl, w_eor, w_tbnz = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if (
+            (w_bl & 0xFC000000) == 0x94000000
+            and (w_eor & 0xFFFFFFE0) == 0x52000000  # eor wR, w0, #1
+            and (w_tbnz & 0xFFF80000) == 0x37000000  # tbnz wR, #0, skip
+            and (w_tbnz & 0x1F) == (w_eor & 0x1F)
+        ):
+            fk.patch_u32(
+                "ppl.pmap_set_jit_entitled",
+                va + 8,
+                NOP,
+                expected_insn=w_tbnz,
+                note="Enable pmap->wx_allowed (APRR_EL0 JIT write-protect toggle) for macOS MAP_JIT processes",
+            )
+            patched_ent = True
+            break
+    if not patched_ent:
+        raise LookupError(f"Could not find tbnz after allow-jit check in pmap_set_jit_entitled @ {ent_jit[0]:#x}")
+
+
+def patch_ppl_pmap_cs_allow_untrusted(fk: FilesetKernel) -> None:
+    """Allow ad-hoc and Developer ID binaries outside TrustCache in pmap_cs (macOS parity).
+
+    On iPadOS, PPL's pmap_cs_authorize_cd_entry() (called from ubc_cs_blob_add via PPL #0x52)
+    rejects both ad-hoc signed binaries (CS_ADHOC) and macOS Developer ID CMS signatures
+    that are not in a TrustCache by jumping to `mov w0, #0x15; b ret` (silently returning
+    EPERM -> SIGKILL 137 with no crash log).
+
+    Rewriting that single rejection block to assign trust level 8
+    (PMAP_CS_IN_LOADED_TRUST_CACHE, which is also PMAP_CS_LOWEST_PLATFORM_BINARY_TRUST
+    inside PPL) and rejoin the normal CodeDirectory validation path
+    (`str w8, [sp, #0x2c]; b validate_cd`) preserves full CD integrity & page-hash
+    verification while allowing ad-hoc & Developer ID binaries outside TrustCache.
+    """
+    ppl = fk.entries["com.apple.kernel"].segments["__PPLTEXT"]
+    hits: list[tuple[int, int]] = []  # (rej_va, join_va)
+    for off in range(0, ppl.filesize - 0x40, 4):
+        va = ppl.vmaddr + off
+        # Anchor: `tbz w0, #0, rej; mov w8, #4; str w8, [sp, #0x2c]; b ...`
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if (w0 & 0xFFF8001F) != 0x36000000 or w1 != 0x52800088 or w2 != 0xB9002FE8:
+            continue
+        disp = (w0 >> 5) & 0x3FFF
+        if disp & (1 << 13):
+            disp -= 1 << 14
+        rej_va = va + disp * 4
+        if not (ppl.vmaddr <= rej_va < ppl.vmaddr + ppl.filesize - 8):
+            continue
+        if fk.read_u32(rej_va) == 0x528002A0 and (fk.read_u32(rej_va + 4) & 0xFC000000) == 0x14000000:
+            # Verify CSMAGIC_CODEDIRECTORY (0xfade0c02 -> mov #0xdefa; movk #0x20c, lsl #16) precedes it
+            has_magic = any(
+                fk.read_u32(mva) == 0x529BDF4A and fk.read_u32(mva + 4) == 0x72A0418A
+                for mva in range(max(ppl.vmaddr, va - 0x500), va, 4)
+            )
+            if has_magic:
+                hits.append((rej_va, va + 8))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 pmap_cs_authorize_cd_entry untrusted exit in __PPLTEXT, got {len(hits)}")
+    rej_va, join_va = hits[0]
+    import os
+
+    dev_trust = os.environ.get("MACOSONIPAD_DEV_TRUST", "0") == "1"
+    trust_val = 0xA if dev_trust else 0x8  # 0xa = PMAP_CS_IN_STATIC_TRUST_CACHE (dev iteration without TrustCache rebuilds)
+    fk.patch_u32(
+        "ppl.pmap_cs_allow_untrusted_trust",
+        rej_va,
+        0x52800008 | (trust_val << 5),
+        expected_insn=0x528002A0,
+        note=f"Assign trust={trust_val} to ad-hoc & Developer ID binaries outside TrustCache in pmap_cs",
+    )
+    fk.patch_u32(
+        "ppl.pmap_cs_allow_untrusted_join",
+        rej_va + 4,
+        fk.encode_b(rej_va + 4, join_va),
+        expected_insn=fk.read_u32(rej_va + 4),
+        note=f"Rejoin pmap_cs CodeDirectory validation path @ {join_va:#x}",
+    )
+
+
 def patch_amfi_launch_constraints(fk: FilesetKernel) -> None:
     """Allow macOS daemons/shims through AMFI mpo_proc_check_launch_constraints."""
     amfi = "com.apple.driver.AppleMobileFileIntegrity"
@@ -296,6 +455,111 @@ def patch_amfi_vnode_check_signature(fk: FilesetKernel) -> None:
                     expected_insn=ok3,
                     note="Bypass developer-mode gate for non-platform ad-hoc signed binaries",
                 )
+                # Guard csBlobSetEntitlementsMap(ent, blob) against ent == NULL: older macOS
+                # Developer ID apps (e.g. Geekbench 5) carry XML entitlements without a DER slot,
+                # so iPadOS AMFI leaves OSEntitlements* == NULL; stock iPadOS skips
+                # markAsPlatformBinary (`cbz xR, +0x10`) but still calls csBlobSetEntitlementsMap
+                # -> OSEntitlements::getReadOnlyData(NULL) -> data abort (far=0x10).
+                null_patched = False
+                for noff in range(0x20, 0x48, 4):
+                    nva = ok_va + noff
+                    nw0 = fk.read_u32(nva)
+                    nw1 = fk.read_u32(nva + 4)
+                    nw2 = fk.read_u32(nva + 8)
+                    nw3 = fk.read_u32(nva + 12)
+                    nw4 = fk.read_u32(nva + 16)
+                    nw6 = fk.read_u32(nva + 24)
+                    if (
+                        (nw0 & 0xFFFFFFE0) == 0xB4000080  # cbz xR, +0x10
+                        and (nw1 & 0xFFFFFFE0) == 0x34000060  # cbz w9, +0xc
+                        and nw2 == nw4  # mov x0, xR
+                        and (nw2 & 0xFFE0FFFF) == 0xAA0003E0
+                        and ((nw2 >> 16) & 0x1F) == (nw0 & 0x1F)
+                        and (nw3 & 0xFC000000) == 0x94000000  # bl markAsPlatformBinary
+                        and (nw6 & 0xFC000000) == 0x94000000  # bl csBlobSetEntitlementsMap
+                    ):
+                        fk.patch_u32(
+                            "amfi.vnode_check_sig_null_ent",
+                            nva,
+                            (nw0 & 0xFF00001F) | (7 << 5),  # cbz xR, +0x1c (past csBlobSetEntitlementsMap)
+                            expected_insn=nw0,
+                            note="Skip csBlobSetEntitlementsMap when OSEntitlements is NULL (XML-only DER-less apps)",
+                        )
+                        null_patched = True
+                        break
+                if not null_patched:
+                    raise LookupError(f"Could not find csBlobSetEntitlementsMap cbz guard after {ok_va:#x}")
+                # Also suppress XNU's mac_vnode_check_signature panic when AMFI wrote a
+                # fatal_failure_desc (e.g. XML-only entitlements without DER) before
+                # amfi.vnode_check_sig_accept returned 0: retarget `cbz wR, panic_block`
+                # to the adjacent `cbz x20, cleanup_block` target so both the temp path
+                # buffer and fatal_failure_desc are freed cleanly without leaking.
+                ksva = fk.find_cstring(b"mac_vnode_check_signature: MAC hook returned no error", "com.apple.kernel")
+                kxrefs = fk.find_adrp_add_xrefs(ksva, "com.apple.kernel")
+                if len(kxrefs) != 1:
+                    raise LookupError(f"Expected 1 xref to mac_vnode_check_signature panic string, got {len(kxrefs)}")
+                pxref = kxrefs[0]
+                fatal_patched = False
+                for boff in range(0x100, 0x380, 4):
+                    bva = pxref - boff
+                    bw0 = fk.read_u32(bva)
+                    bw1 = fk.read_u32(bva + 4)
+                    if (bw0 & 0xFF000000) == 0x34000000 and (bw1 & 0xFF000000) == 0xB4000000:
+                        i0 = (bw0 >> 5) & 0x7FFFF
+                        if i0 & (1 << 18):
+                            i0 -= 1 << 19
+                        t0 = bva + i0 * 4
+                        i1 = (bw1 >> 5) & 0x7FFFF
+                        if i1 & (1 << 18):
+                            i1 -= 1 << 19
+                        t1 = bva + 4 + i1 * 4
+                        if pxref - 0x40 <= t0 <= pxref and bva < t1 < t0:
+                            fk.patch_u32(
+                                "amfi.vnode_check_sig_no_fatal_panic",
+                                bva,
+                                (bw0 & 0xFF00001F) | ((((t1 - bva) // 4) & 0x7FFFF) << 5),
+                                expected_insn=bw0,
+                                note=f"Free fatal_failure_desc and return 0 instead of panicking ({bva:#x} -> {t1:#x})",
+                            )
+                            fatal_patched = True
+                            break
+                if not fatal_patched:
+                    raise LookupError(f"Could not find mac_vnode_check_signature fatal cbz before {pxref:#x}")
+                # Accept pre-macOS-12 Developer ID apps carrying XML entitlements without a
+                # DER slot (e.g. Geekbench 5): redirect `cbz x8, err_no_der` right after
+                # `b empty_ent` (which calls `OSEntitlements::withIdentity(csblob_get_identity)`)
+                # so AMFI attaches a valid empty OSEntitlements instead of NULL.
+                xsva = fk.find_cstring(b"binary has XML entitlements but no DER slot is present.\x00", amfi)
+                xxrefs = fk.find_adrp_add_xrefs(xsva, amfi)
+                if len(xxrefs) != 1:
+                    raise LookupError(f"Expected 1 xref to XML-only entitlement error string, got {len(xxrefs)}")
+                xerr = xxrefs[0]
+                xml_patched = False
+                for xoff in range(0x10, 0x80, 4):
+                    xva = xerr - xoff
+                    xw0 = fk.read_u32(xva)
+                    xw_prev = fk.read_u32(xva - 4)
+                    if (xw0 & 0xFF00001F) == 0xB4000008 and (xw_prev & 0xFC000000) == 0x14000000:
+                        xi = (xw0 >> 5) & 0x7FFFF
+                        if xi & (1 << 18):
+                            xi -= 1 << 19
+                        xt = xva + xi * 4
+                        pi = xw_prev & 0x03FFFFFF
+                        if pi & (1 << 25):
+                            pi -= 1 << 26
+                        empty_va = (xva - 4) + pi * 4
+                        if xerr - 0x10 <= xt <= xerr and empty_va < xva:
+                            fk.patch_u32(
+                                "amfi.xml_only_entitlements_empty",
+                                xva,
+                                (xw0 & 0xFF00001F) | ((((empty_va - xva) // 4) & 0x7FFFF) << 5),
+                                expected_insn=xw0,
+                                note=f"Treat XML-only DER-less entitlements as empty OSEntitlements ({xva:#x} -> {empty_va:#x})",
+                            )
+                            xml_patched = True
+                            break
+                if not xml_patched:
+                    raise LookupError(f"Could not find XML-only entitlement cbz before {xerr:#x}")
                 return
     raise LookupError(f"Could not find vnode_check_signature accept branch after {start:#x}")
 
@@ -670,6 +934,95 @@ def patch_sandbox_disable_ios_platform(fk: FilesetKernel) -> None:
         )
 
 
+def patch_amfi_skip_seatbelt_profiles(fk: FilesetKernel) -> None:
+    """Skip AMFI's iOS `seatbelt-profiles` entitlement lookup during exec.
+
+    macOS compiles Seatbelt profiles in userspace (`libsystem_secinit`) instead of
+    applying embedded iOS built-in profiles by name inside AMFI/Sandbox exec hooks.
+    Converting `cbz x0, <skip>` immediately before `adrp x1, "seatbelt-profiles"`
+    into an unconditional `b <skip>` prevents iOS built-in profiles from being forced
+    onto macOS binaries.
+    """
+    amfi = "com.apple.driver.AppleMobileFileIntegrity"
+    sva = fk.find_cstring(b"seatbelt-profiles\x00", amfi)
+    xrefs = fk.find_adrp_add_xrefs(sva, amfi)
+    if not xrefs:
+        raise LookupError("Could not locate 'seatbelt-profiles' xref in AMFI")
+    matches = []
+    for xr in xrefs:
+        w_prev = fk.read_u32(xr - 4)
+        # cbz x0, <skip>: opcode 0xB4000000, Rt == 0
+        if (w_prev & 0xFF00001F) == 0xB4000000:
+            imm19 = (w_prev >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            skip_va = (xr - 4) + imm19 * 4
+            matches.append((xr - 4, w_prev, skip_va))
+    if len(matches) != 1:
+        raise LookupError(f"Expected 1 AMFI seatbelt-profiles cbz x0 site, got {len(matches)} (xrefs={[hex(x) for x in xrefs]})")
+    br_va, orig_w, skip_va = matches[0]
+    fk.patch_u32(
+        "amfi.skip_seatbelt_profiles",
+        br_va,
+        fk.encode_b(br_va, skip_va),
+        expected_insn=orig_w,
+        note=f"Skip iOS seatbelt-profiles entitlement lookup in AMFI (-> {skip_va:#x})",
+    )
+
+
+def _find_sandbox_execve_err_site(fk: FilesetKernel) -> tuple[int, int]:
+    """Locate Sandbox hook..execve() error-exit `mov wR, #1` instruction."""
+    sb = "com.apple.security.sandbox"
+    sva = fk.find_cstring(b"Sandbox: hook..execve() killing", sb)
+    off = fk.va_to_off(sva)
+    while fk.buf[off - 1] != 0:
+        off -= 1
+    sva = fk.off_to_va(off)
+    xrefs = fk.find_adrp_add_xrefs(sva, sb)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to hook..execve() killing log, got {len(xrefs)}")
+    xr = xrefs[0]
+    err_va = None
+    for va in range(xr + 8, xr + 0x24, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x14000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            err_va = va + imm26 * 4
+            break
+    if err_va is None:
+        raise LookupError(f"Could not find branch to hook..execve() error exit after {xr:#x}")
+    w_mov = fk.read_u32(err_va)
+    if (w_mov & 0xFFFFFFE0) != 0x52800020:
+        raise AssertionError(f"Expected `mov wR, #1` at {err_va:#x}, got {w_mov:#010x}")
+    return err_va, (w_mov & 0x1F)
+
+
+def patch_sandbox_execve_allow(fk: FilesetKernel) -> None:
+    """Prevent iOS Sandbox hook..execve() from killing macOS extensions/daemons.
+
+    macOS `containermanagerd` omits iOS host special port 25 and macOS binaries carry
+    macOS-only sandbox/container entitlements, causing iPadOS Sandbox's `hook..execve()`
+    to fail with err=13 ("failed to set container"), err=22, or err=565178901 and return
+    1 (`EPERM`), killing System Settings extensions (`GeneralSettings`), About This Mac
+    (`SystemProfiler.AboutExtension`), QuickLook thumbnailers, widgets, `aneuserd`, and
+    `triald.system`. All local allocations and the unattached local sandbox label are
+    released on the cleanup path before returning; change `mov wR, #1` -> `mov wR, #0`
+    so `execve` completes cleanly while retaining the diagnostic log.
+    """
+    err_va, rd = _find_sandbox_execve_err_site(fk)
+    w_mov = 0x52800020 | rd
+    mov_zero = 0x52800000 | rd
+    fk.patch_u32(
+        "sandbox.execve_no_kill",
+        err_va,
+        mov_zero,
+        expected_insn=w_mov,
+        note=f"Return 0 instead of 1 from Sandbox hook..execve() error exit (w{rd}=0)",
+    )
+
+
 def patch_vm_global_extended_va(fk: FilesetKernel) -> None:
     """Grant extended-virtual-addressing (43-bit / 8 TiB jumbo VA) to all processes.
 
@@ -698,6 +1051,33 @@ def patch_vm_global_extended_va(fk: FilesetKernel) -> None:
         expected_insn=w_cbz,
         note="Always enable extended-virtual-addressing (jumbo VA) for macOS xzone_malloc",
     )
+
+    # Also raise the extended-VA ceiling from 512 GiB (0x80_0000_0000) to 2 TiB (0x200_0000_0000),
+    # matching large-file-virtual-addressing on the same 43-bit (8 TiB) T0SZ=21 L1 pmap table.
+    # iPadOS inserts a 385 GiB guard at 0xfc0000000..0x7000000000, leaving only 64 GiB above it
+    # under 512 GiB; macOS JavaScriptCore Gigacage::ensureGigacage() mmaps a 128 GiB contiguous
+    # region (0x20_0000_0000) and traps with brk #0xbb08 if it cannot fit.
+    set_limit_va = None
+    for va in range(base + 0x80, base + 0x140, 4):
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if w0 == 0xAA1703E0 and w1 == 0xAA1603E1 and (w2 & 0xFC000000) == 0x94000000:
+            imm26 = w2 & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            set_limit_va = (va + 8) + (imm26 << 2)
+            break
+    if set_limit_va is not None:
+        for va in range(set_limit_va + 0x100, set_limit_va + 0x1A0, 4):
+            w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+            if w0 == 0xB26217EA and w1 == 0xEB0A011F and w2 == 0xD2C0100B:
+                fk.patch_u32(
+                    "vm.extended_va_2tb",
+                    va + 8,
+                    0xD2C0400B,  # mov x11, #0x20000000000 (2 TiB)
+                    expected_insn=0xD2C0100B,
+                    note="Raise extended-VA ceiling 512 GiB -> 2 TiB so JSC 128 GiB Gigacage mmap fits above guard",
+                )
+                break
 
 
 def patch_nosys_no_sigsys(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
@@ -1043,6 +1423,36 @@ def _find_sleep_wakeup_and_io(fk: FilesetKernel, sc_map: dict[int, int]) -> dict
     if sleep0_va is None:
         raise LookupError("Could not locate bsd_sleep0 from sys_sigsuspend")
 
+    # 1b. bsd_tsleep(chan, pri, wmsg, timo) right after _sleep: `cbz w3, tgt` with `mrs x?, cntvct_el0`
+    #     within 16 insns and `tgt: mov x3, #0; mov x4, #0; mov x5, #0; b sleep0_va`.
+    tsleep_va = None
+    for off in range(0x100, 0xC00, 4):
+        va = sleep0_va + off
+        w0 = fk.read_u32(va)
+        if (w0 & 0xFF00001F) != 0x34000003:
+            continue
+        if not any((fk.read_u32(va + j) & 0xFFFFFFE0) == 0xD53BE040 for j in range(4, 64, 4)):
+            continue
+        disp = (w0 >> 5) & 0x7FFFF
+        if disp & (1 << 18):
+            disp -= 1 << 19
+        tgt = va + disp * 4
+        wb = fk.read_u32(tgt + 12)
+        if (
+            fk.read_u32(tgt) == 0xD2800003
+            and fk.read_u32(tgt + 4) == 0xD2800004
+            and fk.read_u32(tgt + 8) == 0xD2800005
+            and (wb & 0xFC000000) == 0x14000000
+        ):
+            imm = wb & 0x03FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            if tgt + 12 + imm * 4 == sleep0_va:
+                tsleep_va = va
+                break
+    if tsleep_va is None:
+        raise LookupError(f"Could not locate bsd_tsleep after bsd_sleep0 ({sleep0_va:#x})")
+
     # 2. bsd_wakeup right after _sleep/msleep helpers: `mov w1, #0; mov w2, #0; b thread_wakeup_prim`
     wakeup_va = None
     for off in range(0x400, 0xC00, 4):
@@ -1087,6 +1497,7 @@ def _find_sleep_wakeup_and_io(fk: FilesetKernel, sc_map: dict[int, int]) -> dict
 
     return {
         "sleep0_va": sleep0_va,
+        "tsleep_va": tsleep_va,
         "wakeup_va": wakeup_va,
         "uio_addiov_va": uio_addiov_va,
         "dofileread_va": dofileread_va,
@@ -1102,6 +1513,7 @@ def _retarget_sysent(
     narg: int,
     arg_bytes: int,
     name: str,
+    rtype: int | None = None,
 ) -> None:
     """Retarget a BSD sysent[] entry via PAC-preserving chained-fixup 30-bit offset."""
     entry_va = tbl_va + sc_num * 24
@@ -1130,6 +1542,18 @@ def _retarget_sysent(
             expected=old_meta,
             note=f"sysent[{sc_num}] narg={narg}, arg_bytes={arg_bytes}",
         )
+    if rtype is not None:
+        rt_va = entry_va + 16
+        old_rt = fk.read_bytes(rt_va, 4)
+        new_rt = struct.pack("<i", rtype)
+        if new_rt != old_rt:
+            fk.patch_bytes(
+                f"bsd.sys_{name}_rtype",
+                rt_va,
+                new_rt,
+                expected=old_rt,
+                note=f"sysent[{sc_num}] rtype={rtype}",
+            )
 
 
 def _find_sleh_synchronous_sites(fk: FilesetKernel) -> dict[str, int]:
@@ -1385,6 +1809,7 @@ def patch_audit_and_csrctl_cave(
     tbl_va: int,
     sc_map: dict[int, int],
     cave_src: Path,
+    single_volume: bool = True,
 ) -> dict[str, int]:
     """Compile and inject BSM audit, csrctl, S_ISUID/S_ISGID, APFS vol.fs_spec,
     IOKit IOAccelerator alias, in-kernel SysV semaphores, and in-kernel sendfile cave."""
@@ -1566,6 +1991,7 @@ def patch_audit_and_csrctl_cave(
     pspa = _find_exec_handle_port_actions(fk, sc_map[244])
     proc_helpers = _find_current_proc_helpers(fk)
     ioacc_sites = _find_ioacc_ext_configure_power(fk)
+    corpse_site = _find_corpse_allowed_pid_bl(fk)
 
     code_budget = 0x2FC0
     data_budget = 0x2300
@@ -1574,6 +2000,86 @@ def patch_audit_and_csrctl_cave(
     if not (k_exec.vmaddr <= code_va and code_va + code_budget <= k_exec.vmaddr + k_exec.vmsize):
         raise RuntimeError(f"Exec cave {code_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
     data_va = fk.allocate_data_cave(data_budget, align=16)
+
+    # Locate AppleAVDUserClient::sMethods[0] and _createDecoder wrapper (456/192 -> 464/200 ABI shim).
+    avd_sm_va: int | None = None
+    avd_wrap_b_va: int | None = None
+    avd_create_va = sc_map[0]  # dummy fallback if AppleAVD absent
+    if "com.apple.driver.AppleAVD" in fk.entries:
+        avd_dc = fk.entries["com.apple.driver.AppleAVD"].segments["__DATA_CONST"]
+        pat0 = struct.pack("<4I", 0, 456, 0, 192)
+        pat1 = struct.pack("<4I", 0, 4, 0, 3528)
+        pat2 = struct.pack("<4I", 0, 2888, 0, 4)
+        avd_hits: list[int] = []
+        for off in range(0, avd_dc.filesize - 120, 8):
+            fo = avd_dc.fileoff + off
+            if (
+                fk.buf[fo + 8 : fo + 24] == pat0
+                and fk.buf[fo + 48 : fo + 64] == pat1
+                and fk.buf[fo + 88 : fo + 104] == pat2
+            ):
+                avd_hits.append(avd_dc.vmaddr + off)
+        if len(avd_hits) == 1:
+            avd_sm_va = avd_hits[0]
+            q0 = fk.read_u64(avd_sm_va)
+            if (q0 >> 63) != 1:
+                raise AssertionError(f"Expected auth chained fixup at AppleAVD sMethods[0] ({avd_sm_va:#x})")
+            wrap_va = fk.base_va + (q0 & 0x3FFFFFFF)
+            # _createDecoder: bti c; ldr x1, [x2, #0x30]; ldr x2, [x2, #0x58]; b createDecoder
+            if (
+                fk.read_u32(wrap_va + 4) == 0xF9401841
+                and fk.read_u32(wrap_va + 8) == 0xF9402C42
+            ):
+                wb = fk.read_u32(wrap_va + 12)
+                if (wb & 0xFC000000) == 0x14000000:
+                    imm = wb & 0x03FFFFFF
+                    if imm & (1 << 25):
+                        imm -= 1 << 26
+                    avd_wrap_b_va = wrap_va + 12
+                    avd_create_va = avd_wrap_b_va + imm * 4
+
+    # Compile xnu_parity_cave.c first (cave_csrctl, cave_proc_read_task_asid, cave_avd_create_decoder, cave_sendfile) so
+    # macos_compat_cave.c stays comfortably inside the 12 KB gap.
+    parity_src = cave_src.parent / "xnu_parity_cave.c"
+    parity_budget = 0x700
+    parity_va = fk.allocate_exec_cave(parity_budget, align=16, near_va=code_va)
+    parity_code, parity_syms, parity_bss = compile_cave(
+        parity_src,
+        code_va=parity_va,
+        data_va=data_va,
+        externals={
+            "copyin": copyin_va,
+            "copyout": copyout_va,
+            "uio_addiov": io_syms["uio_addiov_va"],
+            "dofileread": io_syms["dofileread_va"],
+            "dofilewrite": io_syms["dofilewrite_va"],
+            "k_avd_create_decoder": avd_create_va,
+        },
+    )
+    if len(parity_code) > parity_budget or parity_bss != 0:
+        raise RuntimeError(f"XNU parity cave exceeded budget: code={len(parity_code):#x}, bss={parity_bss:#x}")
+    fk.patch_bytes(
+        "cave.xnu_parity_code",
+        parity_va,
+        parity_code,
+        expected=b"\x00" * len(parity_code),
+        note=f"Compiled {parity_src.name} ({len(parity_code)} B code @ {parity_va:#x})",
+    )
+    if avd_sm_va is not None and avd_wrap_b_va is not None:
+        fk.patch_bytes(
+            "media.avd_create_decoder_sizes",
+            avd_sm_va + 8,
+            struct.pack("<4I", 0, 464, 0, 200),
+            expected=struct.pack("<4I", 0, 456, 0, 192),
+            note="Widen AppleAVDUserClient::sMethods[0] (456/192 -> 464/200) for macOS VTDecoderXPCService",
+        )
+        fk.patch_u32(
+            "media.avd_create_decoder_shim",
+            avd_wrap_b_va,
+            fk.encode_b(avd_wrap_b_va, parity_syms["cave_avd_create_decoder"]),
+            expected_insn=fk.read_u32(avd_wrap_b_va),
+            note=f"Translate macOS AppleAVD createDecoder in/out (+8B) -> {parity_syms['cave_avd_create_decoder']:#x}",
+        )
 
     externals = {
         "copyin": copyin_va,
@@ -1586,6 +2092,7 @@ def patch_audit_and_csrctl_cave(
         "apfs_fstab_role_fallback": apfs_ft["fallback_va"],
         "ioaccelerator_es_metaclass": metacast["es_meta_va"],
         "bsd_sleep0": io_syms["sleep0_va"],
+        "bsd_tsleep": io_syms["tsleep_va"],
         "bsd_wakeup": io_syms["wakeup_va"],
         "uio_addiov": io_syms["uio_addiov_va"],
         "dofileread": io_syms["dofileread_va"],
@@ -1622,6 +2129,9 @@ def patch_audit_and_csrctl_cave(
         "k_proc_rele": proc_rele_va,
         "k_proc_pidversion": proc_pidver_va,
         "ioacc_configure_power_orig": ioacc_sites["orig_va"] if ioacc_sites else 0,
+        "ioacc_configure_power_post": ioacc_sites["post_va"] if ioacc_sites else 0,
+        "diag_corpse_pid_orig": corpse_site["orig_va"] if corpse_site else 0,
+        "cave_proc_read_task_asid": parity_syms["cave_proc_read_task_asid"],
     }
     for idx, (cbz_va, miss_va) in enumerate(metacast["sites"]):
         externals[f"metacast_{idx}_found"] = cbz_va + 4
@@ -1677,11 +2187,11 @@ def patch_audit_and_csrctl_cave(
         )
 
     # 2. Retarget sysent[] for csrctl (#483), SysV semaphores (#254-256), and sendfile (#337)
-    _retarget_sysent(fk, tbl_va, 483, syms["cave_csrctl"], 3, 12, "csrctl")
+    _retarget_sysent(fk, tbl_va, 483, parity_syms["cave_csrctl"], 3, 12, "csrctl")
     _retarget_sysent(fk, tbl_va, 254, syms["cave_semctl"], 4, 16, "semctl")
     _retarget_sysent(fk, tbl_va, 255, syms["cave_semget"], 3, 12, "semget")
     _retarget_sysent(fk, tbl_va, 256, syms["cave_semop"], 3, 12, "semop")
-    _retarget_sysent(fk, tbl_va, 337, syms["cave_sendfile"], 6, 28, "sendfile")
+    _retarget_sysent(fk, tbl_va, 337, parity_syms["cave_sendfile"], 6, 28, "sendfile")
     if sc_map.get(293) == sc_map.get(0):
         _retarget_sysent(fk, tbl_va, 293, syms["cave_identitysvc"], 2, 12, "identitysvc")
 
@@ -1747,12 +2257,79 @@ def patch_audit_and_csrctl_cave(
         expected_insn=fk.read_u32(sb_sys["check_va"] + 4),
         note="Return 0 from Sandbox mpo_policy_check_syscall",
     )
+    # 6b. Scoped sandbox-state tracking cave (sandbox_ext_cave.c) so libxpc
+    #     xpc_main() `sandbox_check(getpid(), NULL, 0)` returns 1 strictly for
+    #     processes that called SET_PROFILE (call <= 1) or hit hook..execve() error exit.
+    p_pid_off = None
+    getpid_va = sc_map[20]
+    for off in range(0, 0x24, 4):
+        w = fk.read_u32(getpid_va + off)
+        # ldr w8, [x0, #imm12*4]
+        if (w & 0xFFC003FF) == 0xB9400008:
+            p_pid_off = ((w >> 10) & 0xFFF) * 4
+            break
+    if p_pid_off is None:
+        raise LookupError(f"Could not locate p_pid load in sys_getpid ({getpid_va:#x})")
+
+    sb_ext_src = cave_src.parent / "sandbox_ext_cave.c"
+    sb_ext_budget = 0x600
+    sb_ext_data_budget = 0x820
+    sb_ext_va = fk.allocate_exec_cave(sb_ext_budget, align=16, near_va=code_va)
+    if not (k_exec.vmaddr <= sb_ext_va and sb_ext_va + sb_ext_budget <= k_exec.vmaddr + k_exec.vmsize):
+        raise RuntimeError(f"Sandbox ext cave {sb_ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
+    sb_ext_data_va = fk.allocate_data_cave(sb_ext_data_budget, align=16)
+    sb_ext_code, sb_ext_syms, sb_ext_bss = compile_cave(
+        sb_ext_src,
+        code_va=sb_ext_va,
+        data_va=sb_ext_data_va,
+        externals={
+            "copyin": copyin_va,
+            "copyout": copyout_va,
+            "k_proc_pidversion": proc_pidver_va,
+            "k_proc_find": proc_find_va,
+            "k_proc_rele": proc_rele_va,
+            "sandbox_policy_syscall_resume": sb_sys["syscall_va"] + 4,
+        },
+        defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
+    )
+    if len(sb_ext_code) > sb_ext_budget or sb_ext_bss > sb_ext_data_budget:
+        raise RuntimeError(
+            f"Sandbox ext cave exceeded budget: code={len(sb_ext_code):#x}, bss={sb_ext_bss:#x}"
+        )
+    fk.patch_bytes(
+        "cave.sandbox_ext_code",
+        sb_ext_va,
+        sb_ext_code,
+        expected=b"\x00" * len(sb_ext_code),
+        note=f"Compiled {sb_ext_src.name} ({len(sb_ext_code)} B code, {sb_ext_bss} B bss @ {sb_ext_data_va:#x}, p_pid=+{p_pid_off:#x})",
+    )
     fk.patch_u32(
         "sandbox.policy_syscall_set_profile_noop",
         sb_sys["syscall_va"],
-        fk.encode_b(sb_sys["syscall_va"], syms["sandbox_policy_syscall_trampoline"]),
+        fk.encode_b(sb_sys["syscall_va"], sb_ext_syms["sandbox_policy_syscall_ext_trampoline"]),
         expected_insn=0xD503237F,  # pacibsp (after BTI C)
-        note=f"Return 0 for Sandbox SET_PROFILE (call 0/1) -> {syms['sandbox_policy_syscall_trampoline']:#x}",
+        note=f"Track SET_PROFILE (0/1) & answer scoped CHECK_POLICY (2) op==NULL -> {sb_ext_syms['sandbox_policy_syscall_ext_trampoline']:#x}",
+    )
+    execve_err_va, execve_rd = _find_sandbox_execve_err_site(fk)
+    if execve_rd != 20:
+        raise AssertionError(f"Expected hook..execve() error reg w20, got w{execve_rd} at {execve_err_va:#x}")
+    # Verify prologue saves proc_t (x2) into x21 (`mov x21, x2` == 0xAA0203F5)
+    has_x21 = False
+    for va in range(execve_err_va, execve_err_va - 0x2000, -4):
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            for pva in range(va, va + 0x50, 4):
+                if fk.read_u32(pva) == 0xAA0203F5:
+                    has_x21 = True
+                    break
+            break
+    if not has_x21:
+        raise AssertionError(f"Could not verify `mov x21, x2` in hook..execve() prologue before {execve_err_va:#x}")
+    fk.patch_u32(
+        "sandbox.execve_no_kill",
+        execve_err_va,
+        fk.encode_b(execve_err_va, sb_ext_syms["sandbox_execve_mark_trampoline"], link=True),
+        expected_insn=0x52800034,  # mov w20, #1
+        note=f"Record hook..execve() pidversion & return w20=0 -> {sb_ext_syms['sandbox_execve_mark_trampoline']:#x}",
     )
     mac_sc_unix_va = _find_mac_proc_check_syscall_unix(fk, tbl_va)
     fk.patch_u32(
@@ -1770,14 +2347,96 @@ def patch_audit_and_csrctl_cave(
         note="Return 0 from mac_proc_check_syscall_unix",
     )
 
+    # 6c. In-kernel System V message queues (#258-261, #418-419) & legacy IPC
+    #     multiplexers (#251 semsys, #252 msgsys) in sysv_msg_cave.c.
+    if sc_map.get(258) == sc_map.get(0):
+        ka_hits: list[tuple[int, int]] = []
+        for off in range(0, k_exec.filesize - 24, 4):
+            va = k_exec.vmaddr + off
+            if (
+                fk.read_u32(va) == 0xAA0003E8       # mov x8, x0
+                and fk.read_u32(va + 4) == 0x52820002  # mov w2, #0x1000
+                and fk.read_u32(va + 8) == 0x72A003A2  # movk w2, #0x1d, lsl #16
+                and fk.read_u32(va + 12) == 0x33000822 # bfxil w2, w1, #0, #3
+            ):
+                w_adrp = fk.read_u32(va + 16)
+                w_add = fk.read_u32(va + 20)
+                if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
+                    imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    heap_va = ((va + 16) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF)
+                    ka_hits.append((va, heap_va))
+        if len(ka_hits) != 1:
+            raise LookupError(f"Expected 1 kalloc_data anchor, got {len(ka_hits)}")
+        kalloc_data_va, kheap_data_va = ka_hits[0]
+        kf_hits: list[int] = []
+        for off in range(0, k_exec.filesize - 20, 4):
+            va = k_exec.vmaddr + off
+            if fk.read_u32(va) == 0xAA0103E2 and fk.read_u32(va + 4) == 0xAA0003E1:
+                w_adrp = fk.read_u32(va + 8)
+                w_add = fk.read_u32(va + 12)
+                if (w_adrp & 0x9F00001F) == 0x90000000 and (w_add & 0xFFC003FF) == 0x91000000:
+                    imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+                    if imm & (1 << 20):
+                        imm -= 1 << 21
+                    if ((va + 8) & ~0xFFF) + (imm << 12) + ((w_add >> 10) & 0xFFF) == kheap_data_va:
+                        kf_hits.append(va)
+        if len(kf_hits) != 1:
+            raise LookupError(f"Expected 1 kfree_data anchor for {kheap_data_va:#x}, got {len(kf_hits)}")
+        kfree_data_va = kf_hits[0]
+
+        msg_src = cave_src.parent / "sysv_msg_cave.c"
+        msg_budget = 0x900
+        msg_data_budget = 0x900
+        msg_va = fk.allocate_exec_cave(msg_budget, align=16, near_va=code_va)
+        msg_data_va = fk.allocate_data_cave(msg_data_budget, align=16)
+        msg_code, msg_syms, msg_bss = compile_cave(
+            msg_src,
+            code_va=msg_va,
+            data_va=msg_data_va,
+            externals={
+                "copyin": copyin_va,
+                "copyout": copyout_va,
+                "bsd_tsleep": io_syms["tsleep_va"],
+                "bsd_wakeup": io_syms["wakeup_va"],
+                "k_kalloc_data": kalloc_data_va,
+                "k_kfree_data": kfree_data_va,
+                "cave_semctl": syms["cave_semctl"],
+                "cave_semget": syms["cave_semget"],
+                "cave_semop": syms["cave_semop"],
+            },
+            defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
+        )
+        if len(msg_code) > msg_budget or msg_bss > msg_data_budget:
+            raise RuntimeError(
+                f"SysV msg cave exceeded budget: code={len(msg_code):#x}, bss={msg_bss:#x}"
+            )
+        fk.patch_bytes(
+            "cave.sysv_msg_code",
+            msg_va,
+            msg_code,
+            expected=b"\x00" * len(msg_code),
+            note=f"Compiled {msg_src.name} ({len(msg_code)} B code, {msg_bss} B bss @ {msg_data_va:#x})",
+        )
+        _retarget_sysent(fk, tbl_va, 251, msg_syms["cave_semsys"], 5, 20, "semsys")
+        _retarget_sysent(fk, tbl_va, 252, msg_syms["cave_msgsys"], 5, 20, "msgsys")
+        _retarget_sysent(fk, tbl_va, 258, msg_syms["cave_msgctl"], 3, 12, "msgctl")
+        _retarget_sysent(fk, tbl_va, 259, msg_syms["cave_msgget"], 2, 8, "msgget")
+        _retarget_sysent(fk, tbl_va, 260, msg_syms["cave_msgsnd"], 4, 16, "msgsnd")
+        _retarget_sysent(fk, tbl_va, 261, msg_syms["cave_msgrcv"], 5, 20, "msgrcv", rtype=6)
+        _retarget_sysent(fk, tbl_va, 418, msg_syms["cave_msgsnd"], 4, 16, "msgsnd_nocancel")
+        _retarget_sysent(fk, tbl_va, 419, msg_syms["cave_msgrcv"], 5, 20, "msgrcv_nocancel", rtype=6)
+
     # 7. Single-volume CarbonCore PreWarmVolumeCache fix on statfs64 (#345)
-    fk.patch_u32(
-        "bsd.statfs64_preboot_single_vol",
-        sc_map[345],
-        fk.encode_b(sc_map[345], syms["statfs64_preboot_trampoline"]),
-        expected_insn=0xD503237F,  # pacibsp
-        note=f"Return ENOENT for exact statfs64('/System/Volumes/Preboot/') on single-volume rootfs -> {syms['statfs64_preboot_trampoline']:#x}",
-    )
+    if single_volume:
+        fk.patch_u32(
+            "bsd.statfs64_preboot_single_vol",
+            sc_map[345],
+            fk.encode_b(sc_map[345], syms["statfs64_preboot_trampoline"]),
+            expected_insn=0xD503237F,  # pacibsp
+            note=f"Return ENOENT for exact statfs64('/System/Volumes/Preboot/') on single-volume rootfs -> {syms['statfs64_preboot_trampoline']:#x}",
+        )
 
     # 8. Early-boot SIGABRT user-space backtrace mirror on pthread_kill (#328)
     fk.patch_u32(
@@ -1789,13 +2448,38 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 9. EL0 ARMv8.4/v8.5/v8.6 instruction emulator (FEAT_DIT, FEAT_SB, FEAT_ECV, FlagM, LRCPC2)
-    #    + rate-limited UART logger for unhandled SIGILL / SIGTRAP
+    #    + companion cave (FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X) + rate-limited UART logger
+    ext_src = cave_src.parent / "arm64_emu_ext_cave.c"
+    ext_budget = 0x800
+    ext_va = fk.allocate_exec_cave(ext_budget, align=16, near_va=code_va)
+    if not (k_exec.vmaddr <= ext_va and ext_va + ext_budget <= k_exec.vmaddr + k_exec.vmsize):
+        raise RuntimeError(f"Ext emu cave {ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
+    ext_code, ext_syms, ext_bss = compile_cave(
+        ext_src,
+        code_va=ext_va,
+        data_va=data_va + bss_sz,
+        externals={
+            "copyin": copyin_va,
+            "ml_sign_thread_state": externals["ml_sign_thread_state"],
+            "sleh_undef_prev_trampoline": syms["sleh_undef_emulate_trampoline"],
+            "sleh_sync_clean_exit": externals["sleh_sync_clean_exit"],
+        },
+    )
+    if len(ext_code) > ext_budget or ext_bss != 0:
+        raise RuntimeError(f"Ext emu cave exceeded budget: code={len(ext_code):#x}, bss={ext_bss:#x}")
+    fk.patch_bytes(
+        "cave.arm64_emu_ext_code",
+        ext_va,
+        ext_code,
+        expected=b"\x00" * len(ext_code),
+        note=f"Compiled {ext_src.name} ({len(ext_code)} B code, FEAT_FRINTTS)",
+    )
     fk.patch_u32(
         "arm64.emulate_armv84_ec0",
         sleh["undef_bl_va"],
-        fk.encode_b(sleh["undef_bl_va"], syms["sleh_undef_emulate_trampoline"], link=True),
+        fk.encode_b(sleh["undef_bl_va"], ext_syms["arm64_emu_ext_trampoline"], link=True),
         expected_insn=fk.read_u32(sleh["undef_bl_va"]),
-        note=f"Emulate ARMv8.4/v8.5/v8.6 EL0 EC=0x00 traps + log unhandled SIGILL -> {syms['sleh_undef_emulate_trampoline']:#x}",
+        note=f"Emulate ARMv8.4/v8.5/v8.6 EL0 EC=0x00 traps (ext -> main) -> {ext_syms['arm64_emu_ext_trampoline']:#x}",
     )
     fk.patch_u32(
         "arm64.emulate_armv84_ec18",
@@ -1831,6 +2515,18 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 13. Sync task->audit_token.val[6] with BSM audit cave ASID (fixes launchservicesd LSSessionsDictionary)
+    # Verify task_set_tokens offsets used by proc_read_task_asid (+0x318, PAC 0xb91f, asid +0x14, pid +0x18)
+    bl_w = fk.read_u32(audit_tok_hook_va + 12)
+    if (bl_w & 0xFC000000) == 0x94000000:
+        imm26 = bl_w & 0x03FFFFFF
+        if imm26 & (1 << 25):
+            imm26 -= 1 << 26
+        tst_va = (audit_tok_hook_va + 12) + (imm26 << 2)
+        tst_words = [fk.read_u32(tst_va + o) for o in range(0, 0xB0, 4)]
+        assert 0xF2F723F1 in tst_words, f"task_set_tokens PAC diversifier 0xb91f not found at {tst_va:#x}"
+        assert 0xB9001608 in tst_words and 0xB9001A08 in tst_words, (
+            f"task_set_tokens audit_token stores (+0x14/+0x18) not found at {tst_va:#x}"
+        )
     fk.patch_u32(
         "bsd.audit_token_asid",
         audit_tok_hook_va,
@@ -1882,7 +2578,23 @@ def patch_audit_and_csrctl_cave(
             ioacc_sites["bl_va"],
             fk.encode_b(ioacc_sites["bl_va"], syms["ioacc_configure_power_wrap"], link=True),
             expected_insn=ioacc_sites["bl_orig"],
-            note=f"Skip configureAccessoryPower on Port-USB-C@1 (0x4003) -> {syms['ioacc_configure_power_wrap']:#x}",
+            note=f"Skip configureAccessoryPower + post-call on Port-USB-C@1 (0x4003) -> {syms['ioacc_configure_power_wrap']:#x}",
+        )
+        fk.patch_u32(
+            "ioacc.ext_configure_power_skip_tail",
+            ioacc_sites["cbnz_va"],
+            fk.encode_b(ioacc_sites["cbnz_va"], ioacc_sites["epilogue_va"]),
+            expected_insn=ioacc_sites["cbnz_orig"],
+            note=f"Branch directly to extConfigurePower epilogue @ {ioacc_sites['epilogue_va']:#x} (post-call moved into wrapper)",
+        )
+
+    if corpse_site is not None:
+        fk.patch_u32(
+            "diag.corpse_pc_log",
+            corpse_site["bl_va"],
+            fk.encode_b(corpse_site["bl_va"], syms["diag_corpse_pid_wrap"], link=True),
+            expected_insn=corpse_site["bl_orig"],
+            note=f"Log sampled userspace pc/lr/far/esr before Corpse allowed -> {syms['diag_corpse_pid_wrap']:#x}",
         )
 
     return syms
@@ -1962,7 +2674,120 @@ def patch_amfi_allow_adhoc(fk: FilesetKernel) -> None:
                 adhoc_skip_patched = True
                 break
     if not adhoc_skip_patched:
-        raise LookupError(f"Could not locate `tbz w8, #0, {bail_block:#x}` for ad-hoc AMFI bypass")
+        raise LookupError(f"Could not find AMFI ad-hoc tbz before {bail_block:#x}")
+
+
+def patch_amfi_library_validation(fk: FilesetKernel) -> None:
+    """Relax iPadOS blanket AMFI library validation so platform/ad-hoc processes can load retagged plugins.
+
+    On macOS, Core-Audio-Driver-Service, CMIO/camera helpers, and non-LV apps can load
+    3rd-party or retagged HAL/CMIO plugins and frameworks. iPadOS enforces library validation
+    unconditionally (rejecting retagged `BuiltinAudioPlugin.driver` and ad-hoc dylibs with
+    "mapping process is a platform binary, but mapped file is not" / "different Team IDs").
+    Both callers of the helper (`check_lv`) treat `w0 == 1` as allowed (`w19 = 0`) with no
+    out-parameters read. Keep `bti c` intact and replace `pacibsp; stp ...` with `mov w0, #1; ret`.
+    """
+    amfi = "com.apple.driver.AppleMobileFileIntegrity"
+    sva = fk.find_cstring(b"mapping process is a platform binary, but mapped file is not", amfi)
+    xrefs = fk.find_adrp_add_xrefs(sva, amfi)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to AMFI library validation string, got {len(xrefs)}")
+    xr = xrefs[0]
+    pac_va = None
+    for va in range(xr - 4, xr - 0x800, -4):
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            pac_va = va
+            break
+    if pac_va is None:
+        raise LookupError(f"Could not find check_lv pacibsp prologue before {xr:#x}")
+    w1 = fk.read_u32(pac_va + 4)
+    fk.patch_u32(
+        "amfi.library_validation_allow_ret1",
+        pac_va,
+        0x52800020,  # mov w0, #1
+        expected_insn=0xD503237F,
+        note=f"Return 1 (allow) from AMFI library validation helper @ {pac_va:#x}",
+    )
+    fk.patch_u32(
+        "amfi.library_validation_allow_ret",
+        pac_va + 4,
+        0xD65F03C0,  # ret
+        expected_insn=w1,
+        note="Return cleanly from AMFI library validation helper (no stack touch, bti c preserved)",
+    )
+
+
+def patch_camera_isp_load_fw(fk: FilesetKernel) -> None:
+    """Allow AppleH10CamIn::ISP_LoadFirmware_gated to accept raw ISPCPU firmware on customer builds.
+
+    Without iBoot-preloaded CTRR ISP firmware, `applecamerad` sends the raw `h11_isp_fw.bin`
+    payload extracted from `Firmware/isp_bni/adc-petra-j4x.im4p` and `ISP_LoadFirmware_gated`
+    rejects it with `Can't load the requested firmware on customer builds` (`0xe00002e2`).
+    NOP the single `tbz w0, #0, err_block` gate before that log block.
+    """
+    cam = "com.apple.driver.AppleH10CameraInterface"
+    try:
+        sva = fk.find_cstring(b"Can't load the requested firmware on customer builds", cam)
+    except Exception:
+        return  # Not present on boards without AppleH10CameraInterface
+    xrefs = fk.find_adrp_add_xrefs(sva, cam)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to ISP_LoadFirmware_gated customer-build string, got {len(xrefs)}")
+    xr = xrefs[0]
+    err_block = xr - 0x1C  # `adrp x8, funcname; add; str; adrp x0; ...; adrp x3, str`
+    patched = False
+    for va in range(err_block - 0x80, err_block, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFFF8001F) == 0x36000000:  # tbz w0, #0, target
+            imm = (w >> 5) & 0x3FFF
+            if imm & (1 << 13):
+                imm -= 1 << 14
+            if va + imm * 4 == err_block:
+                fk.patch_u32(
+                    "camera.isp_load_fw_allow_bin",
+                    va,
+                    0xD503201F,  # nop
+                    expected_insn=w,
+                    note=f"Allow ISP_LoadFirmware_gated bin-format load on customer build @ {va:#x}",
+                )
+                patched = True
+                break
+    if not patched:
+        raise LookupError(f"Could not find `tbz w0, #0, {err_block:#x}` in ISP_LoadFirmware_gated")
+
+    # If the optional ISP-ANE AFPP IPC surface is NULL in AppleH10CamIn::ISP_Init(),
+    # return kIOReturnSuccess (matching the existing `fAFPP == NULL` path) instead of
+    # failing with 0xE00002D9 (`AFPP surface is not available, no ISP-ANE IPC`).
+    try:
+        afpp_sva = fk.find_cstring(b"AFPP surface is not available, no ISP-ANE IPC", cam)
+    except Exception:
+        afpp_sva = None
+    if afpp_sva is not None:
+        axrefs = fk.find_adrp_add_xrefs(afpp_sva, cam)
+        if len(axrefs) == 1:
+            err_va = axrefs[0] - 0x1C  # adrp x8, funcname
+            for va in range(err_va - 0x400, err_va, 4):
+                w = fk.read_u32(va)
+                if (w & 0xFF00001F) == 0xB4000008:  # cbz x8, target
+                    imm = (w >> 5) & 0x7FFFF
+                    if imm & (1 << 18):
+                        imm -= 1 << 19
+                    if va + imm * 4 == err_va:
+                        w_ok = fk.read_u32(va - 0x10)
+                        if (w_ok & 0xFF00001F) == 0xB4000000:  # cbz x0, ok_va
+                            imm_ok = (w_ok >> 5) & 0x7FFFF
+                            if imm_ok & (1 << 18):
+                                imm_ok -= 1 << 19
+                            ok_va = (va - 0x10) + imm_ok * 4
+                            new_imm = (ok_va - va) // 4
+                            fk.patch_u32(
+                                "camera.isp_init_allow_no_afpp",
+                                va,
+                                0xB4000008 | ((new_imm & 0x7FFFF) << 5),
+                                expected_insn=w,
+                                note=f"Return success when ISP-ANE AFPP surface is absent @ {va:#x}",
+                            )
+                        break
 
 
 def patch_disable_child_panic_on_crash(fk: FilesetKernel) -> None:
@@ -2127,6 +2952,1064 @@ def patch_iokit_disable_dext_crash_panic(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find `tbnz w8, #0, panic` branch to IOUserServer panic block near {xr:#x}")
 
 
+def patch_aks_lock_state_unlocked(fk: FilesetKernel) -> None:
+    """Return keybag_state_been_unlocked (0x4) from AKS selector 7 on AP-only (no-SEP) boots.
+
+    When SEP is offline, AppleSEPKeyStore::handleUserClientSelector(7) (aks_get_lock_state)
+    returns 0/error, causing MKBDeviceUnlockedSinceBoot() == 0. That cascades into:
+      - gamed exit-255 crash-loop ("Will not attempt to access files before first unlock") -> Chess hangs
+      - passd staying in BFU mode -> blocks accountsd PassbookAccountNotificationPlugin -> Music hangs
+      - imagent / Messages hang during daemon connection setup
+
+    Note: when AppleVPKeyStore is enabled via MACOSONIPAD_KEXTPORT, AppleSEPKeyStore's
+    personality is neutered and AppleVPKeyStore handles AKS natively.
+    """
+    aks = "com.apple.driver.AppleSEPKeyStore"
+    ex = fk.entries[aks].segments["__TEXT_EXEC"]
+    hits: list[tuple[int, int]] = []  # (patch_va, ok_va)
+    for off in range(0x20, ex.filesize - 0x60, 4):
+        va = ex.vmaddr + off
+        # Anchor on selector 7 (`mov w1, #7; bl resolve`) preceded by `mov w8, #-1; str w8, [sp, #0xcc]; ldr x8, [x19, #0x20]`
+        if fk.read_u32(va) != 0x528000E1 or (fk.read_u32(va + 4) & 0xFC000000) != 0x94000000:
+            continue
+        pva = va - 0x18
+        if (
+            fk.read_u32(pva) == 0x12800008  # mov w8, #-1
+            and fk.read_u32(pva + 4) == 0xB900CFE8  # str w8, [sp, #0xcc]
+            and fk.read_u32(pva + 8) == 0xF9401268  # ldr x8, [x19, #0x20]
+        ):
+            cbz_va = va + 0x44
+            w_cbz = fk.read_u32(cbz_va)
+            if (w_cbz & 0xFF00001F) == 0x34000000 and fk.read_u32(cbz_va + 4) == 0x52980155:
+                disp = (w_cbz >> 5) & 0x7FFFF
+                if disp & (1 << 18):
+                    disp -= 1 << 19
+                ok_va = cbz_va + disp * 4
+                hits.append((pva, ok_va))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 AKS selector 7 (aks_get_lock_state) handler, got {len(hits)}")
+    pva, ok_va = hits[0]
+    fk.patch_u32(
+        "aks.get_lock_state_unlocked_val",
+        pva,
+        0x52800088,  # mov w8, #4 (keybag_state_been_unlocked, unlocked)
+        expected_insn=0x12800008,
+        note="Report keybag_state_been_unlocked (0x4) from aks_get_lock_state on AP-only boot",
+    )
+    fk.patch_u32(
+        "aks.get_lock_state_unlocked_store",
+        pva + 4,
+        0xB900D3E8,  # str w8, [sp, #0xd0]
+        expected_insn=0xB900CFE8,
+        note="Store unlocked state (0x4) into selector 7 output slot [sp, #0xd0]",
+    )
+    fk.patch_u32(
+        "aks.get_lock_state_unlocked_ret",
+        pva + 8,
+        fk.encode_b(pva + 8, ok_va),
+        expected_insn=0xF9401268,
+        note=f"Return kIOReturnSuccess with state=0x4 via {ok_va:#x}",
+    )
+
+
+def patch_sep_quiesce_unbooted(fk: FilesetKernel) -> None:
+    """Allow IOPlatformQuiesceAction to succeed when SEP was never booted.
+
+    With AP-only boot (`sepfw-load-at-boot = 0`, `AppleVPKeyStore`), `AppleSEPManager`'s
+    `_setPowerState(2 -> 0)` transitions cleanly and sets `fState = 0`, and its wake
+    paths already skip SEP IPC when `sep-booted` is false / firmware is NULL. However,
+    `AppleSEPManagerARM::callPlatformFunction(gIOPlatformQuiesceActionKey)` panics with
+    `"SEP is being asked to sleep, but was never booted."` when `fState == 0`.
+    Redirect that `cbz wN, <panic_bl>` to the function's existing `return 0` block.
+    """
+    sep = "com.apple.driver.AppleSEPManager"
+    sva = fk.find_cstring(b'"SEP is being asked to sleep, but was never booted." @%s:%d\x00', sep)
+    xrefs = fk.find_adrp_add_xrefs(sva, sep)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 SEP never-booted panic xref, found {len(xrefs)}")
+
+    # Find start of the cold panic stub (`bti c` if immediately preceding `pacibsp`, else `pacibsp`).
+    stub_va = None
+    for d in range(4, 0x80, 4):
+        va = xrefs[0] - d
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            stub_va = va - 4 if fk.read_u32(va - 4) == 0xD503245F else va
+            break
+    if stub_va is None:
+        raise LookupError(f"Could not find prologue for SEP never-booted stub near {xrefs[0]:#x}")
+
+    # Find the unique `bl <stub_va>` inside AppleSEPManager __TEXT_EXEC.
+    te = fk.entries[sep].segments["__TEXT_EXEC"]
+    bl_hits: list[int] = []
+    for off in range(0, te.filesize, 4):
+        va = te.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            if va + imm26 * 4 == stub_va:
+                bl_hits.append(va)
+    if len(bl_hits) != 1:
+        raise LookupError(f"Expected 1 bl to SEP never-booted stub {stub_va:#x}, found {len(bl_hits)}")
+    bl_va = bl_hits[0]
+
+    # Locate the `cbz wN, <bl_va>` guarding `fState == 0` in callPlatformFunction.
+    cbz_va = None
+    for d in range(4, 0x180, 4):
+        va = bl_va - d
+        w = fk.read_u32(va)
+        if (w & 0xFF000000) == 0x34000000:  # cbz wRt, label
+            imm19 = (w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            if va + imm19 * 4 == bl_va:
+                cbz_va = va
+                break
+    if cbz_va is None:
+        raise LookupError(f"Could not find cbz wN -> {bl_va:#x} in AppleSEPManagerARM::callPlatformFunction")
+
+    # Locate the `mov wR, #0; mov x0, xR` (or `mov w0, #0`) return-success block before `bl_va`.
+    ret0_va = None
+    for va in range(bl_va - 0x40, bl_va - 4, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if w0 == MOV_W0_0:
+            ret0_va = va
+            break
+        if (w0 & 0xFFFFFFE0) == 0x52800000:  # mov wRd, #0
+            rd = w0 & 0x1F
+            if w1 == (0xAA0003E0 | (rd << 16)):  # mov x0, xRd
+                ret0_va = va
+                break
+    if ret0_va is None or ret0_va <= cbz_va:
+        raise LookupError(f"Could not find return-0 epilogue before {bl_va:#x}")
+
+    old_cbz = fk.read_u32(cbz_va)
+    rt = old_cbz & 0x1F
+    delta = (ret0_va - cbz_va) // 4
+    new_cbz = 0x34000000 | ((delta & 0x7FFFF) << 5) | rt
+    fk.patch_u32(
+        "sep.quiesce_unbooted_ok",
+        cbz_va,
+        new_cbz,
+        expected_insn=old_cbz,
+        note=f"AppleSEPManagerARM::callPlatformFunction: cbz w{rt} {ret0_va:#x} (skip panic when SEP unbooted)",
+    )
+
+    # Also bypass AppleT8027PMGR / AppleT8020PMGR S2R 5-second SEP_PS (0x80600) poll:
+    # With AP-only boot (sepfw-load-at-boot=0), SEP stays in SEPROM idle (SEP_PS=0x1f0000ff)
+    # so `tst w0, #0xf0; b.eq <epilogue>` never clears and panics with
+    # `"SEP still running after 5s SEP_PS %x\n" @AppleT8027PMGR.cpp:267`.
+    pmgr = next((k for k in fk.entries if k.startswith("com.apple.driver.AppleT802") and k.endswith("PMGR")), None)
+    if pmgr:
+        pmgr_sva = fk.find_cstring(b'"SEP still running after 5s SEP_PS %x\\n" @%s:%d\x00', pmgr)
+        pmgr_xrefs = fk.find_adrp_add_xrefs(pmgr_sva, pmgr)
+        if not pmgr_xrefs:
+            raise LookupError(f"Expected >=1 SEP_PS panic xref in {pmgr}, found 0")
+        for idx, xva in enumerate(pmgr_xrefs):
+            beq_va = None
+            for d in range(8, 0x50, 4):
+                va = xva - d
+                w_tst = fk.read_u32(va - 4)
+                w_beq = fk.read_u32(va)
+                if w_tst == 0x721C0C1F and (w_beq & 0xFF00001F) == 0x54000000:  # tst w0, #0xf0; b.eq
+                    beq_va = va
+                    break
+            if beq_va is None:
+                raise LookupError(f"Could not find `tst w0, #0xf0; b.eq` before {xva:#x} in {pmgr}")
+            old_beq = fk.read_u32(beq_va)
+            imm19 = (old_beq >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            epilogue_va = beq_va + imm19 * 4
+            if epilogue_va <= xva:
+                raise LookupError(f"Unexpected b.eq target {epilogue_va:#x} <= {xva:#x} in {pmgr}")
+            b_delta = (epilogue_va - beq_va) // 4
+            new_b = 0x14000000 | (b_delta & 0x03FFFFFF)
+            fk.patch_u32(
+                f"pmgr.sep_s2r_unbooted_ok[{idx}]",
+                beq_va,
+                new_b,
+                expected_insn=old_beq,
+                note=f"{pmgr}: b {epilogue_va:#x} (skip 5s SEP_PS poll & panic when SEP unbooted)",
+            )
+
+
+def patch_s2idle_sleep(fk: FilesetKernel) -> None:
+    """Replace hardware S2R (SOC_OFF / pmu go hib) with clean ARM64 s2idle WFI sleep.
+
+    On tethered AP-only boots without SEPOS/LLB resume tokens, hardware S2R
+    (`IOPlatformQuiesceAction` -> `AppleDialogSPMIPMU` `pmu go hib (0x7)`) powers
+    down the SoC cleanly, but wake cold-boots Apple's signed NOR LLB which cannot
+    resume an unsigned tethered kernel. Instead, once all peripherals (Display, GPU,
+    Wi-Fi, USB-C, NVMe, Audio, Cameras, DARTs, SMC 'slpa') and secondary CPUs 1-7
+    are asleep and the boot CPU reaches `AppleARMCPU::quiesceCPU` (`isBootCPU==1`):
+      1. Redirect `bl IOPlatformQuiesceAction` -> an exec cave in `com.apple.kernel`:
+         - Releases secondary CPUs from `ml_arm_sleep`'s WFE barrier (`sleep_barrier=0; sev`).
+         - Disables ARM Generic Timers (`CNTP_CTL_EL0=0`, `CNTV_CTL_EL0=0`).
+         - Loops in `dsb sy; isb; wfi` until AIC asserts an IRQ/FIQ in `ISR_EL1`
+           (Power button / Lid / SMC / Magic Keyboard wake event).
+         - Re-arms `sleep_barrier=1`, clears `CPU_SLEEPING` (`0x800`), calls
+           `timer_resync_deadlines()`, re-enables `CNTV_CTL_EL0=1`/`CNTP_CTL_EL0=2`,
+           and branches to XNU's `Load_context` to resume `cpu_sleep` cleanly.
+      2. Symmetrically NOP `bl IOPlatformActiveAction` in `AppleARMCPU::initCPU`.
+    """
+    ap_id = "com.apple.driver.AppleARMPlatform"
+    ap_te = fk.entries[ap_id].segments["__TEXT_EXEC"]
+    init_hits: list[int] = []
+    quiesce_hits: list[int] = []
+    for off in range(0, ap_te.filesize - 16, 4):
+        va = ap_te.vmaddr + off
+        w0, w1, w2, w3 = (
+            fk.read_u32(va),
+            fk.read_u32(va + 4),
+            fk.read_u32(va + 8),
+            fk.read_u32(va + 12),
+        )
+        # AppleARMCPU::initCPU: ldrb w8, [x19, #0xea]; tbz w8, #0, +8; bl IOPlatformActiveAction; ldrb w8, [x19, #0xe9]
+        if w0 == 0x3943AA68 and w1 == 0x36000048 and (w2 & 0xFC000000) == 0x94000000 and w3 == 0x3943A668:
+            init_hits.append(va + 8)
+        # AppleARMCPU::quiesceCPU: strb wzr, [x0, #0xe8]; ldrb w8, [x0, #0xea]; tbz w8, #0, +0xc; bl IOPlatformQuiesceAction
+        if w0 == 0x3903A01F and w1 == 0x3943A808 and w2 == 0x36000068 and (w3 & 0xFC000000) == 0x94000000:
+            quiesce_hits.append(va + 12)
+    if len(init_hits) != 1 or len(quiesce_hits) != 1:
+        raise LookupError(
+            f"Expected unique initCPU/quiesceCPU hooks in {ap_id}, got init={len(init_hits)}, quiesce={len(quiesce_hits)}"
+        )
+    init_bl_va = init_hits[0]
+    quiesce_bl_va = quiesce_hits[0]
+
+    # Follow quiesceCPU epilogue tail-branch -> ml_arm_sleep stub -> GOT -> ml_arm_sleep -> sleep_barrier VA
+    w_b_ep = fk.read_u32(quiesce_bl_va + 4)
+    if (w_b_ep & 0xFC000000) != 0x14000000:
+        raise LookupError(f"Expected b <epilogue> at {quiesce_bl_va + 4:#x}, got {w_b_ep:#x}")
+    imm26 = w_b_ep & 0x03FFFFFF
+    if imm26 & (1 << 25):
+        imm26 -= 1 << 26
+    ep_va = (quiesce_bl_va + 4) + imm26 * 4
+    ml_stub_va = None
+    for d in range(0, 0x30, 4):
+        w = fk.read_u32(ep_va + d)
+        if (w & 0xFC000000) == 0x14000000:
+            t = w & 0x03FFFFFF
+            if t & (1 << 25):
+                t -= 1 << 26
+            ml_stub_va = (ep_va + d) + t * 4
+            break
+    if ml_stub_va is None:
+        raise LookupError(f"Could not find tail-branch to ml_arm_sleep stub from {ep_va:#x}")
+    w_adrp = fk.read_u32(ml_stub_va)
+    w_add = fk.read_u32(ml_stub_va + 4)
+    if (w_adrp & 0x9F000000) != 0x90000000 or (w_add & 0xFFC00000) != 0x91000000:
+        raise LookupError(f"Unexpected ml_arm_sleep stub at {ml_stub_va:#x}")
+    adrp_imm = (((w_adrp >> 5) & 0x7FFFF) << 2) | ((w_adrp >> 29) & 3)
+    if adrp_imm & (1 << 20):
+        adrp_imm -= 1 << 21
+    got_va = ((ml_stub_va & ~0xFFF) + (adrp_imm << 12)) + ((w_add >> 10) & 0xFFF)
+    ml_arm_sleep_va = fk.base_va + (fk.read_u64(got_va) & 0x3FFFFFFF)
+
+    # Locate `adrp x8, page; str wzr, [x8, #imm]; dmb ish` inside ml_arm_sleep
+    sleep_barrier_va = None
+    for d in range(0, 0x120, 4):
+        va = ml_arm_sleep_va + d
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if (w0 & 0x9F00001F) == 0x90000008 and (w1 & 0xFFC003FF) == 0xB900011F and w2 == 0xD5033BBF:
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = (va & ~0xFFF) + (imm << 12)
+            sleep_barrier_va = page + (((w1 >> 10) & 0xFFF) * 4)
+            break
+    if sleep_barrier_va is None:
+        raise LookupError(f"Could not locate sleep_barrier store in ml_arm_sleep ({ml_arm_sleep_va:#x})")
+
+    # Locate arm_sleep_continuation -> platform_quiesce_and_sleep -> timer_disable -> timer_resync_deadlines
+    z_sva = fk.find_cstring(b"zombie processor @%s:%d\x00", "com.apple.kernel")
+    z_xrefs = fk.find_adrp_add_xrefs(z_sva, "com.apple.kernel")
+    if len(z_xrefs) != 1:
+        raise LookupError(f"Expected 1 zombie processor xref, got {len(z_xrefs)}")
+    cont_va = None
+    for d in range(4, 0x100, 4):
+        if fk.read_u32(z_xrefs[0] - d) == 0xD503237F:  # pacibsp
+            cont_va = z_xrefs[0] - d
+            break
+    if cont_va is None:
+        raise LookupError(f"Could not find arm_sleep_continuation prologue before {z_xrefs[0]:#x}")
+
+    # Last `bl` right before zombie panic adrp is platform_quiesce_and_sleep
+    pq_bl_va = None
+    for d in range(4, 0x30, 4):
+        w = fk.read_u32(z_xrefs[0] - d)
+        if (w & 0xFC000000) == 0x94000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            pq_bl_va = (z_xrefs[0] - d) + imm26 * 4
+            break
+    if pq_bl_va is None:
+        raise LookupError(f"Could not find platform_quiesce_and_sleep call before {z_xrefs[0]:#x}")
+
+    # Inside platform_quiesce_and_sleep: msr s3_1_c15_c0_0, x16 (0xD519F010); bl kpc; bl timer_disable
+    timer_disable_va = None
+    for d in range(0, 0xA0, 4):
+        va = pq_bl_va + d
+        if fk.read_u32(va) == 0xD519F010:
+            w_td = fk.read_u32(va + 8)
+            if (w_td & 0xFC000000) == 0x94000000:
+                imm26 = w_td & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                timer_disable_va = (va + 8) + imm26 * 4
+                break
+    if timer_disable_va is None:
+        raise LookupError(f"Could not locate timer_disable call in platform_quiesce_and_sleep ({pq_bl_va:#x})")
+
+    # timer_disable ends with `b _timer_resync_deadlines`; immediately after it is `timer_enable` (`pacibsp`).
+    timer_enable_va = None
+    timer_resync_deadlines_va = None
+    for d in range(0x20, 0x100, 4):
+        if fk.read_u32(timer_disable_va + d) == 0xD503237F:  # pacibsp
+            timer_enable_va = timer_disable_va + d
+            w_b = fk.read_u32(timer_enable_va - 4)
+            if (w_b & 0xFC000000) == 0x14000000:
+                imm26 = w_b & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                timer_resync_deadlines_va = (timer_enable_va - 4) + imm26 * 4
+            break
+    if timer_enable_va is None or timer_resync_deadlines_va is None:
+        raise LookupError(f"Could not locate timer_enable / _timer_resync_deadlines after {timer_disable_va:#x}")
+
+    # Locate _cpu_init and _secondary_cpu_main via arm_init_cpu's wake sequence:
+    #   bl _cpu_init; mov w0, #0; bl cpu_timebase_init; bl timer_enable_va ... mov x0, #0; bl _secondary_cpu_main; wfe
+    k_te = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    cpu_init_va = None
+    secondary_cpu_main_va = None
+    for off in range(12, k_te.filesize - 0x200, 4):
+        va = k_te.vmaddr + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) != 0x94000000:
+            continue
+        imm26 = w & 0x03FFFFFF
+        if imm26 & (1 << 25):
+            imm26 -= 1 << 26
+        if va + imm26 * 4 != timer_enable_va:
+            continue
+        w_ci = fk.read_u32(va - 12)
+        if (w_ci & 0xFC000000) == 0x94000000 and fk.read_u32(va - 8) == 0x52800000:
+            c_imm = w_ci & 0x03FFFFFF
+            if c_imm & (1 << 25):
+                c_imm -= 1 << 26
+            cpu_init_va = (va - 12) + c_imm * 4
+            for d in range(0x80, 0x240, 4):
+                sva = va + d
+                if (
+                    fk.read_u32(sva) == 0xD2800000         # mov x0, #0
+                    and (fk.read_u32(sva + 4) & 0xFC000000) == 0x94000000  # bl _secondary_cpu_main
+                    and fk.read_u32(sva + 8) == 0xD503205F  # wfe
+                ):
+                    s_imm = fk.read_u32(sva + 4) & 0x03FFFFFF
+                    if s_imm & (1 << 25):
+                        s_imm -= 1 << 26
+                    secondary_cpu_main_va = (sva + 4) + s_imm * 4
+                    break
+            break
+    if cpu_init_va is None or secondary_cpu_main_va is None:
+        raise LookupError("Could not locate _cpu_init / _secondary_cpu_main via arm_init_cpu")
+
+    def _encode_adrp(pc: int, rd: int, target: int) -> int:
+        delta_pages = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+        return 0x90000000 | ((delta_pages & 3) << 29) | (((delta_pages >> 2) & 0x7FFFF) << 5) | (rd & 0x1F)
+
+    # Locate AppleInterruptController::start `str x0, [x20, #0xb0]` (stores AIC MMIO base VA)
+    aic_id = "com.apple.driver.AppleInterruptController"
+    aic_te = fk.entries[aic_id].segments["__TEXT_EXEC"]
+    aic_str_hits: list[int] = []
+    for off in range(0, aic_te.filesize, 4):
+        va = aic_te.vmaddr + off
+        if fk.read_u32(va) == 0xF9005A80:  # str x0, [x20, #0xb0]
+            aic_str_hits.append(va)
+    if len(aic_str_hits) != 1:
+        raise LookupError(f"Expected 1 AIC MMIO base store in {aic_id}, got {len(aic_str_hits)}")
+    aic_str_va = aic_str_hits[0]
+    aic_base_slot_va = fk.allocate_data_cave(8, align=8)
+    aic_slot_off = (aic_base_slot_va & 0xFFF) // 8
+
+    cave_va = fk.allocate_exec_cave(320, align=16, near_va=quiesce_bl_va)
+    sb_off = (sleep_barrier_va & 0xFFF) // 4
+    insns: list[int] = []
+
+    def emit(w: int) -> None:
+        insns.append(w)
+
+    def cur_pc() -> int:
+        return cave_va + len(insns) * 4
+
+    # 0. Load captured AIC MMIO base VA and ensure SMC mailbox IRQs 260..263 are
+    #    routed to include BIT(AIC_WHOAMI) and IRQ 263 (recv-not-empty) is unmasked.
+    emit(_encode_adrp(cur_pc(), 19, aic_base_slot_va))
+    emit(0xF9400273 | (aic_slot_off << 10))  # ldr x19, [x19, #aic_slot_off*8]
+    cbz_aic_idx = len(insns)
+    emit(NOP)                            # placeholder: cbz x19, skip_aic
+
+    emit(0xB9600275)                     # ldr w21, [x19, #0x2000] (AIC_WHOAMI)
+    emit(0xB9741E76)                     # ldr w22, [x19, #0x341c] (AIC_TARGET_CPU[263])
+    emit(0x91401277)                     # add x23, x19, #0x4000   (AIC_MASK base)
+    emit(0x52800028)                     # mov w8, #1
+    emit(0x1AD52108)                     # lsl w8, w8, w21         (1 << WHOAMI)
+    emit(0x2A0802C9)                     # orr w9, w22, w8         (TARGET | (1 << WHOAMI))
+    emit(0xB9341269)                     # str w9, [x19, #0x3410]  (AIC_TARGET_CPU[260])
+    emit(0xB9341669)                     # str w9, [x19, #0x3414]  (AIC_TARGET_CPU[261])
+    emit(0xB9341A69)                     # str w9, [x19, #0x3418]  (AIC_TARGET_CPU[262])
+    emit(0xB9341E69)                     # str w9, [x19, #0x341c]  (AIC_TARGET_CPU[263])
+    emit(0x52801008)                     # mov w8, #0x80           (bit 7 = IRQ 263 recv-not-empty)
+    emit(0xB901A2E8)                     # str w8, [x23, #0x1a0]   (AIC_MASK_CLR[8])
+    # Mask AOP mailbox IRQs 209..212 (word 6, bits 17..20 = 0x001e0000) across WFI so
+    # periodic aop_wireless_chrg (docked Apple Pencil) reports do not wake s2idle every ~9s.
+    emit(0xB9411AF8)                     # ldr w24, [x23, #0x118]  (AIC_MASK_SET[6]: 1=masked)
+    emit(0x52A003C8)                     # mov w8, #0x1e, lsl #16  (0x001e0000 = IRQs 209..212)
+    emit(0x0A380118)                     # bic w24, w8, w24        (bits that were unmasked)
+    emit(0xB9011AE8)                     # str w8, [x23, #0x118]   (AIC_MASK_SET[6] = mask AOP)
+
+    skip_aic_idx = len(insns)
+    insns[cbz_aic_idx] = 0xB4000013 | (((skip_aic_idx - cbz_aic_idx) & 0x7FFFF) << 5)
+
+    # 1. Force safe clock-gate-only WFI on boot CPU (CYC_OVRD_EL1 = ok2pwrdn_force_up,
+    #    irq_mode=0, fiq_mode=0, dis_wfi_ret=0) so WFI stays in full retention and resumes
+    #    at the very next instruction on AIC nIRQ (Power button / Lid / SMC / USB).
+    emit(0xD53DF51A)                     # mrs x26, s3_5_c15_c5_0 (CYC_OVRD_EL1)
+    emit(0x9266E748)                     # and x8, x26, #~0x03f00000 (clear WFI/IRQ/FIQ modes)
+    emit(0x927FF908)                     # and x8, x8, #~1 (clear dis_wfi_ret)
+    emit(0xB2670108)                     # orr x8, x8, #0x02000000 (ok2pwrdn_force_up)
+    emit(0xD51DF508)                     # msr s3_5_c15_c5_0, x8
+    emit(0xD5033FDF)                     # isb
+
+    # 1b. Release secondary CPUs waiting in ml_arm_sleep WFE loop so they power off cleanly
+    #     (with deep_sleep=0 patched at ml_arm_sleep so they do NOT set ACC_CFG_EL1 cluster shutdown!)
+    emit(_encode_adrp(cur_pc(), 8, sleep_barrier_va))
+    emit(0xB900011F | (sb_off << 10))    # str wzr, [x8, #sb_off*4]
+    emit(0xD5033BBF)                     # dmb ish
+    emit(0xD503209F)                     # sev
+
+    # 2. Disable ARM Generic Timers (CNTP & CNTV) before entering WFI
+    emit(0xD51BE23F)                     # msr cntp_ctl_el0, xzr
+    emit(0xD51BE33F)                     # msr cntv_ctl_el0, xzr
+    emit(0xD5033FDF)                     # isb
+
+    # 3. Park boot CPU in hardware WFI until AIC raises an IRQ/FIQ in ISR_EL1
+    wfi_loop_idx = len(insns)
+    emit(0xD5033F9F)                     # dsb sy
+    emit(0xD5033FDF)                     # isb
+    emit(0xD503207F)                     # wfi
+    emit(0xD538C10B)                     # mrs x11, isr_el1
+    emit(0xF27A057F)                     # tst x11, #0xc0 (IRQ | FIQ)
+    loop_rel = wfi_loop_idx - len(insns)
+    emit(0x54000000 | ((loop_rel & 0x7FFFF) << 5))  # b.eq wfi_loop
+
+    # 3a. Restore CYC_OVRD_EL1 and original AIC_TARGET_CPU[260..263]
+    emit(0xD51DF51A)                     # msr s3_5_c15_c5_0, x26 (restore CYC_OVRD_EL1)
+    emit(0xD5033FDF)                     # isb
+    cbz_aic3_idx = len(insns)
+    emit(NOP)                            # placeholder: cbz x19, skip_aic_restore
+    emit(0xB9341276)                     # str w22, [x19, #0x3410]
+    emit(0xB9341676)                     # str w22, [x19, #0x3414]
+    emit(0xB9341A76)                     # str w22, [x19, #0x3418]
+    emit(0xB9341E76)                     # str w22, [x19, #0x341c]
+    emit(0xB9019AF8)                     # str w24, [x23, #0x198]  (AIC_MASK_CLR[6] = restore AOP)
+    skip_aic3_idx = len(insns)
+    insns[cbz_aic3_idx] = 0xB4000013 | (((skip_aic3_idx - cbz_aic3_idx) & 0x7FFFF) << 5)
+
+    # 4a. Re-arm sleep_barrier = 1 for subsequent sleep cycles
+    emit(_encode_adrp(cur_pc(), 8, sleep_barrier_va))
+    emit(0x52800029)                     # mov w9, #1
+    emit(0xB9000109 | (sb_off << 10))    # str w9, [x8, #sb_off*4]
+    emit(0xD5033BBF)                     # dmb ish
+
+    # 4b. Clear CPU_SLEEPING (0x800) in cpu_data->cpu_flags ([cpu_data + 2]) and run _cpu_init()
+    #     (restores cpu_running=1 and _cpc_hw_configure, exact inverse of _ml_cpu_down)
+    emit(0xD538D088)                     # mrs x8, tpidr_el1
+    emit(0xF940D108)                     # ldr x8, [x8, #0x1a0]
+    emit(0x91000908)                     # add x8, x8, #2
+    emit(0x52810009)                     # mov w9, #0x800
+    emit(0x78291108)                     # ldclrh w9, w8, [x8]
+    emit(fk.encode_b(cur_pc(), cpu_init_va, link=True))
+
+    # 4c. Re-enable timers and resync XNU deadlines (matching arm_init_cpu wake sequence)
+    emit(fk.encode_b(cur_pc(), timer_enable_va, link=True))
+    emit(0x52800028)                     # mov w8, #1
+    emit(0xD51BE328)                     # msr cntv_ctl_el0, x8
+    emit(0x52800048)                     # mov w8, #2
+    emit(0xD51BE228)                     # msr cntp_ctl_el0, x8
+    emit(0xD5033FDF)                     # isb
+    emit(0xD538D088)                     # mrs x8, tpidr_el1
+    emit(0xF940D108)                     # ldr x8, [x8, #0x1a0]
+    emit(0x92800009)                     # mov x9, #-1
+    emit(0xF9008909)                     # str x9, [x8, #0x110] (cpu_data->timer_deadline = -1)
+    emit(fk.encode_b(cur_pc(), timer_resync_deadlines_va, link=True))
+
+    # 4d. Hand off to XNU's official S2R wake entry `_secondary_cpu_main(NULL)` ->
+    #     `_load_context(idle_thread)` -> `_processor_up` (marks CPU online!) ->
+    #     `_recount_processor_online` -> `_smr_cpu_join` -> `_machine_load_context` ->
+    #     returns to `cpu_sleep` wake path & resumes macOS!
+    emit(0xD2800000)                     # mov x0, #0
+    emit(fk.encode_b(cur_pc(), secondary_cpu_main_va, link=False))
+
+    # 5. Tiny helper hooked at AppleInterruptController::start `str x0, [x20, #0xb0]`
+    #    to capture AIC's mapped MMIO virtual base into aic_base_slot_va.
+    aic_save_va = cur_pc()
+    emit(0xF9005A80)                     # str x0, [x20, #0xb0] (original insn)
+    emit(_encode_adrp(cur_pc(), 8, aic_base_slot_va))
+    emit(0xF9000100 | (aic_slot_off << 10))  # str x0, [x8, #aic_slot_off*8]
+    emit(RET)                            # ret
+
+    cave_bytes = b"".join(struct.pack("<I", w) for w in insns)
+    if len(cave_bytes) > 320:
+        raise RuntimeError(f"s2idle trampoline ({len(cave_bytes)}B) exceeded 320B cave")
+    fk.patch_bytes(
+        "pm.s2idle_trampoline",
+        cave_va,
+        cave_bytes,
+        note=(
+            f"ARM64 s2idle WFI trampoline ({len(insns)} insns / {len(cave_bytes)}B @ {cave_va:#x}; "
+            f"barrier={sleep_barrier_va:#x}, cpu_init={cpu_init_va:#x}, "
+            f"resync={timer_resync_deadlines_va:#x}, wake={secondary_cpu_main_va:#x}, "
+            f"aic_slot={aic_base_slot_va:#x})"
+        ),
+    )
+    fk.patch_u32(
+        "pm.s2idle_capture_aic_base",
+        aic_str_va,
+        fk.encode_b(aic_str_va, aic_save_va, link=True),
+        expected_insn=0xF9005A80,
+        note=f"AppleInterruptController::start: capture AIC MMIO base into {aic_base_slot_va:#x} via bl {aic_save_va:#x}",
+    )
+    fk.patch_u32(
+        "pm.s2idle_quiesce_hook",
+        quiesce_bl_va,
+        fk.encode_b(quiesce_bl_va, cave_va, link=False),
+        note=f"AppleARMCPU::quiesceCPU (boot CPU): enter s2idle WFI @ {cave_va:#x} instead of S2R SOC_OFF",
+    )
+    fk.patch_u32(
+        "pm.s2idle_skip_platform_active",
+        init_bl_va,
+        NOP,
+        note="AppleARMCPU::initCPU: symmetrically skip IOPlatformActiveAction on s2idle wake",
+    )
+
+    # 1c. Prevent secondary CPUs in ml_arm_sleep from passing deep_sleep=1 to
+    #     _arm64_prepare_for_sleep (which sets cluster-wide ACC_CFG_EL1 power-down bits
+    #     on the shared Vortex P-cluster, killing boot CPU 4 when it enters WFI!).
+    #     Locate the WFE barrier loop in ml_arm_sleep, then `mov w0, #1; bl _arm64_prepare_for_sleep`.
+    sec_wfe_va = None
+    for d in range(0, 0x200, 4):
+        if fk.read_u32(ml_arm_sleep_va + d) == 0xD503205F:  # wfe
+            sec_wfe_va = ml_arm_sleep_va + d
+            break
+    if sec_wfe_va is None:
+        raise LookupError(f"Could not locate sleep_barrier WFE loop in ml_arm_sleep ({ml_arm_sleep_va:#x})")
+    sec_prep_va = None
+    for d in range(0x10, 0x80, 4):
+        va = sec_wfe_va + d
+        if fk.read_u32(va) == 0x52800020 and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000:
+            sec_prep_va = va
+            break
+    if sec_prep_va is None:
+        raise LookupError(f"Could not locate secondary CPU `mov w0, #1; bl _arm64_prepare_for_sleep` after {sec_wfe_va:#x}")
+    fk.patch_u32(
+        "pm.s2idle_sec_cpu_no_cluster_pd",
+        sec_prep_va,
+        MOV_W0_0,
+        expected_insn=0x52800020,
+        note=f"ml_arm_sleep (secondary CPUs): pass deep_sleep=0 to _arm64_prepare_for_sleep (preserve P-cluster ACC_CFG_EL1)",
+    )
+
+    # Keep SMC (AppleSMCPMU + AppleSMCKeysEndpoint / iop-smc-nub) awake across s2idle:
+    # All hardware wake sources on J417 (Power/hold, VolUp, VolDown, HallEffect lid,
+    # charger) route through smc-pmu -> SMC ASC mailbox direct AIC IRQs (260-263).
+    # If AppleSMCPMU sends 'slpa' and AppleSMCKeysEndpoint powers down iop-smc-nub,
+    # SMC stops sending AP mailbox IRQs and WFI can never wake on Power button / lid.
+    smc_id = "com.apple.driver.AppleSMC"
+    if smc_id in fk.entries:
+        # 1. AppleSMCPMU::callPlatformFunction: locate via gIOPlatformSleepActionKey string xref
+        smc_sleep_sva = fk.find_cstring(b"gIOPlatformSleepActionKey result=%x", smc_id)
+        smc_sleep_xrefs = fk.find_adrp_add_xrefs(smc_sleep_sva, smc_id)
+        if not smc_sleep_xrefs:
+            raise LookupError("Could not locate AppleSMCPMU gIOPlatformSleepActionKey xref")
+        # Scan backward from first xref for `ldrb w8, [x19, #0xd6]; tbz w8, #0, <fallthrough>`
+        pmu_sleep_tbz = None
+        for d in range(8, 0x90, 4):
+            va = smc_sleep_xrefs[0] - d
+            if fk.read_u32(va) == 0x39435A68 and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
+                pmu_sleep_tbz = va + 4
+                break
+        if pmu_sleep_tbz is None:
+            raise LookupError("Could not locate AppleSMCPMU sleep flag tbz")
+        w_st = fk.read_u32(pmu_sleep_tbz)
+        imm14 = (w_st >> 5) & 0x3FFF
+        if imm14 & (1 << 13):
+            imm14 -= 1 << 14
+        pmu_sleep_skip = pmu_sleep_tbz + imm14 * 4
+        fk.patch_u32(
+            "pm.s2idle_smc_pmu_keep_awake_sleep",
+            pmu_sleep_tbz,
+            fk.encode_b(pmu_sleep_tbz, pmu_sleep_skip),
+            expected_insn=w_st,
+            note=f"AppleSMCPMU::callPlatformFunction(Sleep): skip 'slpa' -> b {pmu_sleep_skip:#x}",
+        )
+
+        # Symmetrically skip AppleSMCPMU::callPlatformFunction(Wake) 'waka'
+        pmu_wake_tbz = None
+        for d in range(0x10, 0x180, 4):
+            va = pmu_sleep_tbz + d
+            if fk.read_u32(va) == 0x39435A68 and (fk.read_u32(va + 4) & 0xFFF8001F) == 0x36000008:
+                pmu_wake_tbz = va + 4
+                break
+        if pmu_wake_tbz is None:
+            raise LookupError("Could not locate AppleSMCPMU wake flag tbz")
+        w_wt = fk.read_u32(pmu_wake_tbz)
+        imm14 = (w_wt >> 5) & 0x3FFF
+        if imm14 & (1 << 13):
+            imm14 -= 1 << 14
+        pmu_wake_skip = pmu_wake_tbz + imm14 * 4
+        fk.patch_u32(
+            "pm.s2idle_smc_pmu_keep_awake_wake",
+            pmu_wake_tbz,
+            fk.encode_b(pmu_wake_tbz, pmu_wake_skip),
+            expected_insn=w_wt,
+            note=f"AppleSMCPMU::callPlatformFunction(Wake): skip 'waka' -> b {pmu_wake_skip:#x}",
+        )
+
+        # 2. AppleSMCKeysEndpoint::callPlatformFunction: find sleep/wake handlers via
+        #    the same gIOPlatformSleepActionKey GOT slot used right before pmu_sleep_tbz.
+        #    Pattern at pmu_sleep_tbz - 0x18: adrp x8, got_page; ldr x8, [x8, #got_off]
+        w_got_adrp = fk.read_u32(pmu_sleep_tbz - 0x18)
+        w_got_ldr = fk.read_u32(pmu_sleep_tbz - 0x14)
+        g_imm = (((w_got_adrp >> 5) & 0x7FFFF) << 2) | ((w_got_adrp >> 29) & 3)
+        if g_imm & (1 << 20):
+            g_imm -= 1 << 21
+        sleep_got_page = ((pmu_sleep_tbz - 0x18) & ~0xFFF) + (g_imm << 12)
+        sleep_got_imm12 = (w_got_ldr >> 10) & 0xFFF
+        sleep_sym_va = fk.base_va + (fk.read_u64(sleep_got_page + sleep_got_imm12 * 8) & 0x3FFFFFFF)
+
+        smc_te = fk.entries[smc_id].segments["__TEXT_EXEC"]
+        ep_sleep_cmp = None
+        for off in range(0, smc_te.filesize - 20, 4):
+            va = smc_te.vmaddr + off
+            if va == pmu_sleep_tbz - 0x18:
+                continue
+            w0 = fk.read_u32(va)
+            if (w0 & 0x9F00001F) != 0x90000008:
+                continue
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            if ((va & ~0xFFF) + (imm << 12)) != sleep_got_page:
+                continue
+            w1 = fk.read_u32(va + 4)
+            w4 = fk.read_u32(va + 16)
+            if ((w1 >> 10) & 0xFFF) == sleep_got_imm12 and (w4 & 0xFF00001F) == 0x54000000:
+                ep_sleep_cmp = va
+                break
+        if ep_sleep_cmp is None:
+            raise LookupError("Could not locate AppleSMCKeysEndpoint::callPlatformFunction Sleep/Wake dispatch")
+
+        def _beq_target(va: int) -> int:
+            w = fk.read_u32(va)
+            if (w & 0xFF00001F) != 0x54000000:
+                raise LookupError(f"Expected b.eq at {va:#x}, got {w:#x}")
+            imm19 = (w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            return va + imm19 * 4
+
+        ep_sleep_va = _beq_target(ep_sleep_cmp + 16)
+        ep_wake_va = _beq_target(ep_sleep_cmp + 36)
+
+        # Find `cbz w0, <ok_va>` inside ep_sleep_va and ep_wake_va (+0x40 after `blraa x8, x16`)
+        def _cbz_w0_target(start_va: int) -> int:
+            for d in range(0x20, 0x60, 4):
+                w = fk.read_u32(start_va + d)
+                if (w & 0xFF00001F) == 0x34000000:
+                    imm19 = (w >> 5) & 0x7FFFF
+                    if imm19 & (1 << 18):
+                        imm19 -= 1 << 19
+                    return (start_va + d) + imm19 * 4
+            raise LookupError(f"Could not find cbz w0 after {start_va:#x}")
+
+        ep_sleep_ok = _cbz_w0_target(ep_sleep_va)
+        ep_wake_ok = _cbz_w0_target(ep_wake_va)
+        # Verify `mov w0, #0` sits right before ep_sleep_ok, else emit mov w0, #0 + b
+        fk.patch_u32(
+            "pm.s2idle_smc_ep_keep_awake_sleep_0",
+            ep_sleep_va,
+            MOV_W0_0,
+            note="AppleSMCKeysEndpoint(Sleep): return 0 without powering down iop-smc-nub",
+        )
+        fk.patch_u32(
+            "pm.s2idle_smc_ep_keep_awake_sleep_1",
+            ep_sleep_va + 4,
+            fk.encode_b(ep_sleep_va + 4, ep_sleep_ok),
+            note=f"AppleSMCKeysEndpoint(Sleep): b {ep_sleep_ok:#x} (keep SMC mailbox AIC IRQs live)",
+        )
+        fk.patch_u32(
+            "pm.s2idle_smc_ep_keep_awake_wake_0",
+            ep_wake_va,
+            MOV_W0_0,
+            note="AppleSMCKeysEndpoint(Wake): symmetrically return 0 (iop-smc-nub stayed awake)",
+        )
+        fk.patch_u32(
+            "pm.s2idle_smc_ep_keep_awake_wake_1",
+            ep_wake_va + 4,
+            fk.encode_b(ep_wake_va + 4, ep_wake_ok),
+            note=f"AppleSMCKeysEndpoint(Wake): b {ep_wake_ok:#x}",
+        )
+
+        # 2b. AppleSMCPMU::handleSystemPowerStateChange: skip sending 'slpw' (0x736c7077)
+        #     to SMC key 'MBSE' on kIOMessageSystemCapabilityChange (0xe0000340).
+        #     Once SMC firmware receives 'slpw', it enters AP-sleep mode and switches
+        #     Power/VolUp/VolDown/HallEffect events from AP mailbox IRQs to S2R PMU wake!
+        #     ('rest' and 'offw' for reboot/poweroff remain untouched.)
+        slpw_hits: list[tuple[int, int]] = []
+        for off in range(4, smc_te.filesize - 8, 4):
+            va = smc_te.vmaddr + off
+            if fk.read_u32(va) == 0x528E0EE8 and fk.read_u32(va + 4) == 0x72AE6D88:
+                w_cbnz = fk.read_u32(va - 4)
+                if (w_cbnz & 0xFF000000) == 0x35000000:  # cbnz wN, <ret_va>
+                    imm19 = (w_cbnz >> 5) & 0x7FFFF
+                    if imm19 & (1 << 18):
+                        imm19 -= 1 << 19
+                    ret_va = (va - 4) + imm19 * 4
+                    slpw_hits.append((va - 4, ret_va))
+        if len(slpw_hits) != 1:
+            raise LookupError(f"Expected 1 AppleSMCPMU 'slpw' write site, got {len(slpw_hits)}")
+        slpw_br, slpw_ret = slpw_hits[0]
+        fk.patch_u32(
+            "pm.s2idle_smc_pmu_skip_slpw",
+            slpw_br,
+            fk.encode_b(slpw_br, slpw_ret),
+            note=f"AppleSMCPMU::handleSystemPowerStateChange: skip MBSE 'slpw' -> b {slpw_ret:#x} (keep SMC HID wake IRQs live)",
+        )
+
+    # 3. Keep AppleM68Buttons SMC-PMU interrupts enabled during sleep!
+    #    AppleM68Buttons::setPowerState(0) calls IOEventSource::disable() on every
+    #    button/lid vector, which sends mode=4 enable=0 to SMC via AppleSMCPMU::disableVectorHard
+    #    and silences Power/VolUp/VolDown/HallEffect mailbox wake IRQs.
+    m68_id = "com.apple.driver.AppleM68Buttons"
+    if m68_id in fk.entries:
+        m68_te = fk.entries[m68_id].segments["__TEXT_EXEC"]
+        m68_hits: list[tuple[int, int]] = []
+        for off in range(0, m68_te.filesize - 0x38, 4):
+            va = m68_te.vmaddr + off
+            # ldr w8, [x19, #0x204]; cbz w8, <skip>; mov x20, #0; add x21, x19, #0x1a0 ... ldr x8, [x16, #0xb8]! (disable)
+            if (
+                fk.read_u32(va) == 0xB9420668
+                and (fk.read_u32(va + 4) & 0xFF00001F) == 0x34000008
+                and fk.read_u32(va + 8) == 0xD2800014
+                and fk.read_u32(va + 12) == 0x91068275
+                and fk.read_u32(va + 0x28) == 0xF84B8E08
+            ):
+                w_cbz = fk.read_u32(va + 4)
+                imm19 = (w_cbz >> 5) & 0x7FFFF
+                if imm19 & (1 << 18):
+                    imm19 -= 1 << 19
+                skip_va = (va + 4) + imm19 * 4
+                m68_hits.append((va + 4, skip_va))
+        if len(m68_hits) != 1:
+            raise LookupError(f"Expected 1 AppleM68Buttons sleep disable loop, got {len(m68_hits)}")
+        cbz_va, skip_va = m68_hits[0]
+        fk.patch_u32(
+            "pm.s2idle_m68_keep_buttons_enabled",
+            cbz_va,
+            fk.encode_b(cbz_va, skip_va),
+            note=f"AppleM68Buttons::setPowerState(0): keep SMC button/lid IRQs enabled for s2idle wake -> b {skip_va:#x}",
+        )
+
+    # 4. Keep AppleDialogSPMIPMU & AppleSPMIController awake across s2idle!
+    #    - AppleDialogSPMIPMU::callPlatformFunction(Sleep) disables the d2483 PMU IRQ and
+    #      calls _lockBus(1) (which is only unlocked in IOPlatformActiveAction — skipped in s2idle!).
+    #    - AppleSPMIController::callPlatformFunction(Sleep) masks SPMI interrupts to sleep-mask.
+    #    Skip both Sleep and Wake handlers symmetrically so d2483 PMU -> SPMI -> SMC stays live
+    #    across s2idle and SPMI never remains locked after resume.
+    spmipmu_id = "com.apple.driver.AppleSPMIPMU"
+    if spmipmu_id in fk.entries:
+        sp_te = fk.entries[spmipmu_id].segments["__TEXT_EXEC"]
+        sp_hits: list[tuple[int, int, int]] = []
+        for off in range(0, sp_te.filesize - 0x160, 4):
+            va = sp_te.vmaddr + off
+            # Sleep @ va: `ldr x0, [x19, #0x148]; ... mov w1, #1; bl _lockBus; mov w21, #0; str xzr, [x19, #0x170]; b ret;`
+            # Wake @ va+0x150: `ldr x0, [x19, #0x158]` (unlocks bus + unlocks mutex [x19, #0x168] + re-enables IRQ)
+            if (
+                fk.read_u32(va) == 0xF940A660             # ldr x0, [x19, #0x148] (Sleep start)
+                and fk.read_u32(va + 0x28) == 0x52800021  # mov w1, #1
+                and fk.read_u32(va + 0x30) == 0x52800015  # mov w21, #0
+                and fk.read_u32(va + 0x34) == 0xF900BA7F  # str xzr, [x19, #0x170]
+                and fk.read_u32(va + 0x150) == 0xF940AE60 # ldr x0, [x19, #0x158] (Wake start)
+            ):
+                sp_hits.append((va, va + 0x30, va + 0x150))
+        if len(sp_hits) != 1:
+            raise LookupError(f"Expected 1 AppleDialogSPMIPMU Sleep/Wake site, got {len(sp_hits)}")
+        sp_sleep, sp_ok, sp_wake = sp_hits[0]
+        fk.patch_u32(
+            "pm.s2idle_spmipmu_skip_sleep",
+            sp_sleep,
+            fk.encode_b(sp_sleep, sp_ok),
+            expected_insn=0xF940A660,
+            note=f"AppleDialogSPMIPMU(Sleep): skip PMU IRQ disable & _lockBus(1) -> b {sp_ok:#x}",
+        )
+        fk.patch_u32(
+            "pm.s2idle_spmipmu_skip_wake",
+            sp_wake,
+            fk.encode_b(sp_wake, sp_ok),
+            expected_insn=0xF940AE60,
+            note=f"AppleDialogSPMIPMU(Wake): symmetrically skip bus/mutex unlock & IRQ enable -> b {sp_ok:#x}",
+        )
+
+    spmi_id = "com.apple.driver.AppleSPMI"
+    if spmi_id in fk.entries:
+        sc_te = fk.entries[spmi_id].segments["__TEXT_EXEC"]
+        sc_sleep_va = None
+        for off in range(0, sc_te.filesize - 16, 4):
+            va = sc_te.vmaddr + off
+            # Sleep handler start: `str wzr, [x25, #0xdd0]; movi v0.2d, #0; str q0, [x25, #0xdc0]`
+            if (
+                fk.read_u32(va) == 0xB90DD33F
+                and fk.read_u32(va + 4) == 0x6F00E400
+                and fk.read_u32(va + 8) == 0x3D837320
+            ):
+                sc_sleep_va = va
+                break
+        if sc_sleep_va is None:
+            raise LookupError("Could not locate AppleSPMIController Sleep handler")
+        # Scan backward from sc_sleep_va for `b.eq sc_sleep_va` and the Wake `b.ne <super_va>` 20 bytes later
+        sc_beq_va = None
+        for d in range(0x40, 0x200, 4):
+            va = sc_sleep_va - d
+            w = fk.read_u32(va)
+            if (w & 0xFF00001F) == 0x54000000:
+                imm19 = (w >> 5) & 0x7FFFF
+                if imm19 & (1 << 18):
+                    imm19 -= 1 << 19
+                if va + imm19 * 4 == sc_sleep_va:
+                    sc_beq_va = va
+                    break
+        if sc_beq_va is None:
+            raise LookupError("Could not locate AppleSPMIController Sleep b.eq dispatch")
+        sc_bne_va = sc_beq_va + 20
+        w_bne = fk.read_u32(sc_bne_va)
+        if (w_bne & 0xFF00001F) != 0x54000001:
+            raise LookupError(f"Expected b.ne at {sc_bne_va:#x}, got {w_bne:#x}")
+        imm19 = (w_bne >> 5) & 0x7FFFF
+        if imm19 & (1 << 18):
+            imm19 -= 1 << 19
+        sc_super_va = sc_bne_va + imm19 * 4
+        fk.patch_u32(
+            "pm.s2idle_spmi_skip_sleep",
+            sc_beq_va,
+            NOP,
+            note="AppleSPMIController(Sleep): keep SPMI IRQ enable regs untouched across s2idle",
+        )
+        fk.patch_u32(
+            "pm.s2idle_spmi_skip_wake",
+            sc_bne_va,
+            fk.encode_b(sc_bne_va, sc_super_va),
+            expected_insn=w_bne,
+            note=f"AppleSPMIController(Wake): symmetrically chain to super -> b {sc_super_va:#x}",
+        )
+
+    # 5. Keep RTBuddy(PMP) and RTBuddy(SIO) awake across s2idle!
+    #    On real S2R, ApplePMP and AppleSmartIO2 send RTKIT IOP_SLEEP (0x201) to PMP/SIO
+    #    during IOPlatformSleepAction, halting those coprocessors and relying on LLB/iBoot
+    #    to cold-restart them on wake. Without an SoC reset in s2idle, RTBuddy(PMP) panics
+    #    after 20s ("No response received in 20s, PMP not started? (4)") on wake, and
+    #    AppleSmartIO2 would hit the identical timeout for SIO. Symmetrically skip their
+    #    IOPlatformSleepAction / IOPlatformWakeAction dispatch so PMP & SIO stay live.
+    if smc_id in fk.entries:
+        for kext_id, tag, expected_hits in (
+            ("com.apple.driver.ApplePMP", "pmp", 2),
+            ("com.apple.driver.AppleSmartIO2", "sio", 1),
+        ):
+            if kext_id not in fk.entries:
+                continue
+            kte = fk.entries[kext_id].segments["__TEXT_EXEC"]
+            disp_hits: list[int] = []
+            for off in range(0, kte.filesize - 40, 4):
+                va = kte.vmaddr + off
+                wa = fk.read_u32(va)
+                if (wa & 0x9F000000) != 0x90000000:
+                    continue
+                wb = fk.read_u32(va + 4)
+                if (wb & 0xFFC00000) != 0xF9400000 or (wa & 0x1F) != ((wb >> 5) & 0x1F):
+                    continue
+                im = (((wa >> 5) & 0x7FFFF) << 2) | ((wa >> 29) & 3)
+                if im & (1 << 20):
+                    im -= 1 << 21
+                g_va = ((va & ~0xFFF) + (im << 12)) + (((wb >> 10) & 0xFFF) * 8)
+                try:
+                    sym = fk.base_va + (fk.read_u64(g_va) & 0x3FFFFFFF)
+                except Exception:
+                    continue
+                if sym == sleep_sym_va:
+                    w_s_beq = fk.read_u32(va + 16)
+                    w_w_beq = fk.read_u32(va + 36)
+                    if (w_s_beq & 0xFF00001F) == 0x54000000 and (w_w_beq & 0xFF00001F) == 0x54000000:
+                        disp_hits.append(va)
+            if len(disp_hits) != expected_hits:
+                raise LookupError(
+                    f"Expected {expected_hits} Sleep/Wake dispatch site(s) in {kext_id}, got {len(disp_hits)}"
+                )
+            for idx_h, va in enumerate(disp_hits):
+                sfx = f"_{idx_h}" if expected_hits > 1 else ""
+                fk.patch_u32(
+                    f"pm.s2idle_{tag}_skip_sleep{sfx}",
+                    va + 16,
+                    NOP,
+                    note=f"{kext_id}(Sleep): skip RTBuddy IOP_SLEEP halt (no LLB restart in s2idle)",
+                )
+                fk.patch_u32(
+                    f"pm.s2idle_{tag}_skip_wake{sfx}",
+                    va + 36,
+                    NOP,
+                    note=f"{kext_id}(Wake): symmetrically skip RTBuddy wake (coprocessor stayed live)",
+                )
+
+        # 6. Keep ApplePMGR in Active state (1) across s2idle!
+        #    ApplePMGR::callPlatformFunction(Sleep) sets _sleepState ([x21, #0x1b70] / #0x494) = 6
+        #    and relies on IOPlatformActiveAction (skipped in s2idle) to reset it back to 1 before
+        #    IOPlatformWakeAction. Leaving _sleepState == 6 blocks IOMFB / ANS2 enableDevicePower/Clock
+        #    calls after wake and causes a 38s IOPMrootDomain Sleep/Wake hang panic.
+        pmgr_id = "com.apple.driver.ApplePMGR"
+        if pmgr_id in fk.entries:
+            pte = fk.entries[pmgr_id].segments["__TEXT_EXEC"]
+            pmgr_hits: list[tuple[int, int]] = []
+            for off in range(0, pte.filesize - 48, 4):
+                va = pte.vmaddr + off
+                wa = fk.read_u32(va)
+                if (wa & 0x9F000000) != 0x90000000:
+                    continue
+                wb = fk.read_u32(va + 4)
+                if (wb & 0xFFC00000) != 0xF9400000 or (wa & 0x1F) != ((wb >> 5) & 0x1F):
+                    continue
+                im = (((wa >> 5) & 0x7FFFF) << 2) | ((wa >> 29) & 3)
+                if im & (1 << 20):
+                    im -= 1 << 21
+                g_va = ((va & ~0xFFF) + (im << 12)) + (((wb >> 10) & 0xFFF) * 8)
+                try:
+                    sym = fk.base_va + (fk.read_u64(g_va) & 0x3FFFFFFF)
+                except Exception:
+                    continue
+                if sym == sleep_sym_va:
+                    w_s = fk.read_u32(va + 16)
+                    if (w_s & 0xFF00001F) != 0x54000000:
+                        continue
+                    s_tgt = _beq_target(va + 16)
+                    # Wake b.eq sits either +36 (direct) or +44 (after two setup insns)
+                    w_tgt = None
+                    for w_off in (36, 44):
+                        if (fk.read_u32(va + w_off) & 0xFF00001F) == 0x54000000:
+                            w_tgt = _beq_target(va + w_off)
+                            break
+                    if w_tgt is not None:
+                        pmgr_hits.append((s_tgt, w_tgt))
+            if len(pmgr_hits) != 2:
+                raise LookupError(f"Expected 2 ApplePMGR Sleep/Wake sites, got {len(pmgr_hits)}")
+            # Hit 0 (ApplePMGR): Sleep has `mov w8, #6; str w8, [x21, #0x1b70]; ... b <ok_va>`
+            # Hit 1 (ApplePMGR2): Sleep has `mov w19, #0; mov w8, #6; str w8, [x21, #0x494]; b <ret_va>`
+            s0, w0 = pmgr_hits[0]
+            w_b0 = fk.read_u32(s0 + 16)
+            if (w_b0 & 0xFC000000) != 0x14000000:
+                raise LookupError(f"Unexpected ApplePMGR #1 Sleep tail @ {s0 + 16:#x}: {w_b0:#x}")
+            im26 = w_b0 & 0x03FFFFFF
+            if im26 & (1 << 25):
+                im26 -= 1 << 26
+            ok0 = (s0 + 16) + im26 * 4
+            fk.patch_u32(
+                "pm.s2idle_pmgr0_skip_sleep",
+                s0,
+                fk.encode_b(s0, ok0),
+                expected_insn=0x528000C8,  # mov w8, #6
+                note=f"ApplePMGR(Sleep): keep PMGR Active (state=1) across s2idle -> b {ok0:#x}",
+            )
+            fk.patch_u32(
+                "pm.s2idle_pmgr0_skip_wake",
+                w0,
+                fk.encode_b(w0, ok0),
+                note=f"ApplePMGR(Wake): symmetrically return 0 -> b {ok0:#x}",
+            )
+            s1, w1 = pmgr_hits[1]
+            w_b1 = fk.read_u32(s1 + 12)
+            if (w_b1 & 0xFC000000) != 0x14000000:
+                raise LookupError(f"Unexpected ApplePMGR #2 Sleep tail @ {s1 + 12:#x}: {w_b1:#x}")
+            im26 = w_b1 & 0x03FFFFFF
+            if im26 & (1 << 25):
+                im26 -= 1 << 26
+            ret1 = (s1 + 12) + im26 * 4
+            fk.patch_u32(
+                "pm.s2idle_pmgr1_skip_sleep",
+                s1 + 4,
+                fk.encode_b(s1 + 4, ret1),
+                expected_insn=0x528000C8,  # mov w8, #6
+                note=f"ApplePMGR2(Sleep): keep PMGR2 Active across s2idle -> b {ret1:#x}",
+            )
+            fk.patch_u32(
+                "pm.s2idle_pmgr1_skip_wake_0",
+                w1,
+                0x52800013,  # mov w19, #0
+                note="ApplePMGR2(Wake): return 0",
+            )
+            fk.patch_u32(
+                "pm.s2idle_pmgr1_skip_wake_1",
+                w1 + 4,
+                fk.encode_b(w1 + 4, ret1),
+                note=f"ApplePMGR2(Wake): b {ret1:#x}",
+            )
+
+        # 7. Keep all 15 AppleT8020DART IOMMUs enabled across s2idle!
+        #    AppleT8020DART::callPlatformFunction(Sleep) disables every DART's interrupt source
+        #    and sets _dartEnabled=0 / _sleeping=1, relying on IODARTFamily's IOPlatformActiveAction
+        #    (skipped in s2idle) to re-enable them. Leaving all 15 DARTs disabled after wake
+        #    hangs IOMFB (dart-disp0) and NVMe/ANS2 (dart-ans) until IOPMrootDomain's 38s watchdog!
+        dart_id = "com.apple.driver.AppleT8020DART"
+        if dart_id in fk.entries:
+            dte = fk.entries[dart_id].segments["__TEXT_EXEC"]
+            dart_hits: list[tuple[int, int]] = []
+            for off in range(0, dte.filesize - 24, 4):
+                va = dte.vmaddr + off
+                wa = fk.read_u32(va)
+                if (wa & 0x9F000000) != 0x90000000:
+                    continue
+                wb = fk.read_u32(va + 4)
+                if (wb & 0xFFC00000) != 0xF9400000 or (wa & 0x1F) != ((wb >> 5) & 0x1F):
+                    continue
+                im = (((wa >> 5) & 0x7FFFF) << 2) | ((wa >> 29) & 3)
+                if im & (1 << 20):
+                    im -= 1 << 21
+                g_va = ((va & ~0xFFF) + (im << 12)) + (((wb >> 10) & 0xFFF) * 8)
+                try:
+                    sym = fk.base_va + (fk.read_u64(g_va) & 0x3FFFFFFF)
+                except Exception:
+                    continue
+                if sym == sleep_sym_va and (fk.read_u32(va + 16) & 0xFF00001F) == 0x54000000:
+                    s_tgt = _beq_target(va + 16)
+                    # Find `mov w0, #0` right before epilogue within +0x60..+0xb0
+                    ok_va = None
+                    for d in range(0x60, 0xB0, 4):
+                        if fk.read_u32(s_tgt + d) == MOV_W0_0 and fk.read_u32(s_tgt + d + 16) == 0xD65F0FFF:
+                            ok_va = s_tgt + d
+                            break
+                    if ok_va is not None:
+                        dart_hits.append((s_tgt, ok_va))
+            if len(dart_hits) != 1:
+                raise LookupError(f"Expected 1 AppleT8020DART Sleep site, got {len(dart_hits)}")
+            d_sleep, d_ok = dart_hits[0]
+            fk.patch_u32(
+                "pm.s2idle_dart_skip_sleep",
+                d_sleep,
+                fk.encode_b(d_sleep, d_ok),
+                note=f"AppleT8020DART(Sleep): keep all 15 DART IOMMUs active across s2idle -> b {d_ok:#x}",
+            )
+
+
 def patch_acm_no_sep_stall(fk: FilesetKernel) -> None:
     """Eliminate 30s x 7 AppleCredentialManager SEP wait stalls when booting AP-only.
 
@@ -2228,6 +4111,193 @@ def patch_acm_no_sep_stall(fk: FilesetKernel) -> None:
                     note="Skip 7x150ms ACM extPerformCommand DEVICE OFFLINE retry loop",
                 )
                 break
+
+
+def patch_hdcp_and_hpm_no_deadlock(fk: FilesetKernel) -> None:
+    """Prevent AppleHPMARMI2C / IOServiceTerminateThread boot deadlock when SEP is absent.
+
+    Without SEPOS, `AppleSEPHDCPManager` never publishes an `IOHDCPInterface` service.
+    During boot:
+      1. `IOConfigThread_'ext-displayport0'` (`AppleT8027DPTXController` ->
+         `AppleANXDPTXController::handleStart`) calls `IOHDCPInterface::hasCapability` ->
+         `IOHDCPInterface::hdcpInterface` -> `IOService::waitForMatchingService(dict, -1)`
+         and sleeps forever, preventing `ext-displayport0` from publishing
+         `IOAVControllerUserInterface` / `IODPControllerUserInterface`.
+      2. `AppleHPMARMI2C` (`AppleTCControllerType1::setupDPController`) calls
+         `IOService::waitForMatchingService` with `UINT64_MAX` while holding its
+         `IOWorkLoop` gate, deadlocking `IOServiceTerminateThread` (pinning thousands of
+         dead `IOUserClient`s and exited `task_t`s, breaking `gui/501` teardown on
+         `loginwindow` re-login and leaving disconnected HID clients stuck) as well as
+         `AppleHPMDevice`, `SOP`, `USB2`, `USB3`, and `IOAccessoryManager` config threads.
+
+    Fix both:
+      - In `com.apple.iokit.IOHDCPFamily` (`IOHDCPInterface::hdcpInterface`), change
+        `mov x1, x19` -> `mov x1, #0` (non-blocking poll) before `waitForMatchingService`
+        so callers immediately observe no HDCP interface and clear their HDCP bits.
+      - In `com.apple.driver.AppleHPM` (`AppleTCControllerType1::setupDPController`),
+        cap both `mov x1, #-1` timeouts to `movz x1, #2, lsl #32` (~8.59 s) as
+        defense-in-depth so the HPM workloop gate can never stall indefinitely.
+    """
+    # 1. IOHDCPFamily: IOHDCPInterface::hdcpInterface
+    hdcp = "com.apple.iokit.IOHDCPFamily"
+    hdcp_sva = fk.find_cstring(b"HDCPChannel\x00", hdcp)
+    hdcp_xrefs = fk.find_adrp_add_xrefs(hdcp_sva, hdcp)
+    if not hdcp_xrefs:
+        raise LookupError("Could not locate HDCPChannel xref in IOHDCPFamily")
+    hdcp_site = None
+    for xr in hdcp_xrefs:
+        for d in range(4, 0xA0, 4):
+            va = xr + d
+            w0 = fk.read_u32(va)
+            w1 = fk.read_u32(va + 4)
+            w2 = fk.read_u32(va + 8)
+            # mov x0, x20; mov x1, x19; bl <waitForMatchingService>
+            if w0 == 0xAA1403E0 and w1 == 0xAA1303E1 and (w2 & 0xFC000000) == 0x94000000:
+                hdcp_site = va + 4
+                break
+        if hdcp_site is not None:
+            break
+    if hdcp_site is None:
+        raise LookupError("Could not locate waitForMatchingService timeout in IOHDCPInterface::hdcpInterface")
+    fk.patch_u32(
+        "hdcp.no_sep_wait",
+        hdcp_site,
+        0xD2800001,  # mov x1, #0
+        expected_insn=0xAA1303E1,
+        note="IOHDCPInterface::hdcpInterface: non-blocking waitForMatchingService when SEP absent",
+    )
+    # Apple's IOHDCPInterface::hdcpInterface (IOHDCPInterface.cpp:135) calls its cold
+    # AssertMacros + service->release() helper with x19 == NULL when waitForMatchingService
+    # times out (NULL data abort at far=0x0). Note the matching dict (x20) is already
+    # released right before safeMetaCast, so jump directly to `mov x0, #0; epilogue`.
+    null_guard_va = None
+    ret_null_va = None
+    for d in range(8, 0x80, 4):
+        va = hdcp_site + d
+        if (
+            (fk.read_u32(va - 4) & 0xFF00001F) == 0xB5000000  # cbnz x0, ret_ok (after safeMetaCast)
+            and fk.read_u32(va) == 0xAA1303E0  # mov x0, x19
+            and (fk.read_u32(va + 4) & 0xFC000000) == 0x94000000  # bl cold_assert_release
+        ):
+            # Scan forward for `mov x0, #0` (0xD2800000) followed by `ldp x29, x30`
+            for d2 in range(8, 0x80, 4):
+                if fk.read_u32(va + d2) == 0xD2800000 and (fk.read_u32(va + d2 + 4) & 0xFFC07FFF) == 0xA9407BFD:
+                    null_guard_va = va
+                    ret_null_va = va + d2
+                    break
+            break
+    if null_guard_va is None or ret_null_va is None:
+        raise LookupError("Could not locate NULL-release site in IOHDCPInterface::hdcpInterface")
+    b_delta = (ret_null_va - null_guard_va) // 4
+    fk.patch_u32(
+        "hdcp.null_release_guard",
+        null_guard_va,
+        0x14000000 | (b_delta & 0x03FFFFFF),
+        expected_insn=0xAA1303E0,
+        note=f"IOHDCPInterface::hdcpInterface: skip NULL release helper -> b {ret_null_va:#x}",
+    )
+
+    # 2. AppleHPM: AppleTCControllerType1::setupDPController (defense-in-depth)
+    hpm = "com.apple.driver.AppleHPM"
+    hpm_sva = fk.find_cstring(b"setupDPController\x00", hpm)
+    hpm_xrefs = fk.find_adrp_add_xrefs(hpm_sva, hpm)
+    if not hpm_xrefs:
+        raise LookupError("Could not locate setupDPController xref in AppleHPM")
+    fn_start = None
+    for d in range(4, 0x200, 4):
+        if fk.read_u32(hpm_xrefs[0] - d) == 0xD503237F:  # pacibsp
+            fn_start = hpm_xrefs[0] - d
+            break
+    if fn_start is None:
+        raise LookupError(f"Could not locate pacibsp for setupDPController near {hpm_xrefs[0]:#x}")
+    sites: list[int] = []
+    for va in range(fn_start, hpm_xrefs[0], 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # mov x1, #-1 (0x92800001); bl <waitForMatchingService>
+        if w0 == 0x92800001 and (w1 & 0xFC000000) == 0x94000000:
+            sites.append(va)
+    if len(sites) != 2:
+        raise LookupError(f"Expected 2 `mov x1, #-1; bl` waits in setupDPController, found {len(sites)}")
+    for idx, va in enumerate(sites, 1):
+        fk.patch_u32(
+            f"hpm.setup_dp_timeout_{idx}",
+            va,
+            0xD2C00041,  # movz x1, #2, lsl #32 (0x2_0000_0000 ns ~= 8.59 s)
+            expected_insn=0x92800001,
+            note=f"AppleTCControllerType1::setupDPController wait #{idx}: cap timeout -1 -> 8.59s",
+        )
+
+
+def patch_lifs_no_vfs_setowner(fk: FilesetKernel) -> None:
+    """NOP iPadOS-only vfs_setowner(mp, lmp->uid, lmp->gid) in lifs_mount.
+
+    XNU's mount_common() initializes mp->mnt_fsowner = mp->mnt_fsgroup = KAUTH_UID_NONE
+    (-101), which vnode_attr_handle_uid_and_gid() translates to UNKNOWNUID (99) for root
+    and the caller's uid/gid (e.g. 501:20) when MNT_IGNORE_OWNERSHIP (noowners) is set.
+    macOS lifs.kext (26C62) does not import or call vfs_setowner. iPadOS lifs.kext
+    (24C69) compiles an #if TARGET_OS_IPHONE call to vfs_setowner(mp, uid, gid) using
+    lifs_mount_args uid/gid, which macOS fskitd leaves 0:0, pinning every FSKit/UserFS
+    mount (ExFAT, FAT32, NTFS, etc.) to 0:0 drwx------ so Finder gets EACCES.
+    """
+    lifs_id = "com.apple.filesystems.lifs"
+    if lifs_id not in fk.entries:
+        raise LookupError(f"Missing {lifs_id} in kernelcache")
+    ktxt = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    so_hits: list[int] = []
+    for off in range(0, ktxt.filesize - 8, 4):
+        va = ktxt.vmaddr + off
+        if (
+            fk.read_u32(va) == 0xB909C001       # str w1, [x0, #0x9c0]
+            and fk.read_u32(va + 4) == 0xB909C402  # str w2, [x0, #0x9c4]
+            and fk.read_u32(va + 8) == 0xD65F03C0  # ret
+        ):
+            so_hits.append(va)
+    if len(so_hits) != 1:
+        raise LookupError(f"Expected 1 vfs_setowner body in kernel, found {len(so_hits)}")
+    target_off = so_hits[0] - fk.base_va
+    lifs = fk.entries[lifs_id]
+    got_vas: set[int] = set()
+    for sname in ("__DATA_CONST", "__AUTH_CONST"):
+        seg = lifs.segments.get(sname)
+        if not seg:
+            continue
+        for off in range(0, seg.filesize, 8):
+            val = fk.read_u64(seg.vmaddr + off)
+            if (val & 0xFFFFFFFF) == target_off or (val & 0x3FFFFFFF) == target_off:
+                got_vas.add(seg.vmaddr + off)
+    if not got_vas:
+        return
+    stub_vas: set[int] = set()
+    for gva in got_vas:
+        for xr in fk.find_adrp_add_xrefs(gva, lifs_id):
+            stub_vas.add(xr)
+    if not stub_vas:
+        raise LookupError(
+            f"Found vfs_setowner GOT slot(s) {[hex(v) for v in got_vas]} but no stub in {lifs_id}"
+        )
+    call_sites: list[int] = []
+    for sva in stub_vas:
+        for br_va, _ in fk.find_branches_to_range(sva, sva + 4, lifs_id):
+            w_prev1 = fk.read_u32(br_va - 4)   # mov x0, xM
+            w_prev2 = fk.read_u32(br_va - 8)   # ldr w2, [xN, #imm]
+            w_prev3 = fk.read_u32(br_va - 12)  # ldr w1, [xN, #imm]
+            if (
+                (w_prev1 & 0xFFE0FFE0) == 0xAA0003E0
+                and (w_prev2 & 0xFFC0001F) == 0xB9400002
+                and (w_prev3 & 0xFFC0001F) == 0xB9400001
+            ):
+                call_sites.append(br_va)
+    if len(call_sites) != 1:
+        raise LookupError(
+            f"Expected 1 vfs_setowner call in {lifs_id} lifs_mount, found {len(call_sites)}"
+        )
+    fk.patch_u32(
+        "lifs.no_vfs_setowner",
+        call_sites[0],
+        NOP,
+        note="lifs_mount: skip iPadOS-only vfs_setowner(mp, 0, 0) so MNT_IGNORE_OWNERSHIP keeps KAUTH_UID_NONE (-101 -> 99/caller)",
+    )
 
 
 def patch_bsd_allow_chroot(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
@@ -2581,7 +4651,7 @@ def patch_multitouch_hid_plugin(
     Compacts whitespace inside the 0x0D,0x04 personality in-place (preserving exact
     PRELINK_INFO length) to also attach `displayUUID`, `DisplayIntegrated`, and `Built-In`
     so SkyLight's handle_digitizer_added binds the digitizer to the internal display.
-    Leaves the stylus subdevice (0x0D,0x20 / firefly) untouched for now so it cannot
+    Leaves the stylus subdevice (0x0D,0x20) untouched for now so it cannot
     compete for the main display digitizer slot.
     """
     import re as _re
@@ -2621,6 +4691,7 @@ def patch_multitouch_hid_plugin(
         b"<key>DisplayIntegrated</key><true/>"
         b"<key>IOCFPlugInTypes</key><dict><key>0516B563-B15B-11DA-96EB-0014519758EF</key>"
         b"<string>AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin</string></dict>"
+        b"<key>InputDetectionMode</key><integer>0</integer>"
         b"<key>displayUUID</key><string>" + uuid_b + b"</string>"
     )
     repl_core = compact[: old_plugin_block.start()] + new_plugin_block + compact[old_plugin_block.end() :]
@@ -2636,6 +4707,117 @@ def patch_multitouch_hid_plugin(
         expected=orig,
         note="Route 0x0D,0x04 touchscreen to MultitouchHID.plugin with displayUUID & DisplayIntegrated",
     )
+
+
+def patch_stylus_hid_plugin(fk: FilesetKernel) -> None:
+    """Opt-in: route AppleMultitouchHIDService (0x0D,0x20 / stylus) to macOS MultitouchHID.plugin.
+
+    Leaves DisplayIntegrated unset so the stylus subdevice does not compete for the
+    main finger-touch digitizer slot.
+    """
+    import re as _re
+
+    tag = b"<key>AppleMultitouchHIDService (0x0D,0x20)</key>"
+    pos = fk.buf.find(tag)
+    if pos < 0:
+        raise LookupError("Could not locate AppleMultitouchHIDService (0x0D,0x20) in PRELINK_INFO")
+    dict_s = fk.buf.find(b"<dict>", pos, pos + 128)
+    depth = 0
+    dict_e = -1
+    for m in _re.finditer(rb"</?dict>", fk.buf[dict_s : dict_s + 2048]):
+        depth += 1 if m.group(0) == b"<dict>" else -1
+        if depth == 0:
+            dict_e = dict_s + m.end()
+            break
+    if dict_e < 0:
+        raise LookupError("Could not locate closing </dict> for AppleMultitouchHIDService (0x0D,0x20)")
+    orig = bytes(fk.buf[pos:dict_e])
+    compact = _re.sub(rb">\s+<", b"><", orig)
+    old_s = b"<string>AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin</string>"
+    new_s = b"<string>AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin</string>"
+    if old_s not in compact:
+        raise LookupError("Could not locate AppleMultitouchSPI plugin path in 0x0D,0x20 personality")
+    repl_core = compact.replace(old_s, new_s, 1)
+    if len(repl_core) > len(orig):
+        raise RuntimeError(f"Replacement 0x0D,0x20 personality ({len(repl_core)}B) exceeds original ({len(orig)}B)")
+    repl = repl_core + b" " * (len(orig) - len(repl_core))
+    fk.patch_bytes(
+        "iokit.stylus_hid_plugin",
+        fk.off_to_va(pos),
+        repl,
+        expected=orig,
+        note="Opt-in: route 0x0D,0x20 stylus to macOS MultitouchHID.plugin",
+    )
+
+
+def patch_trackpad_personality(fk: FilesetKernel) -> None:
+    """Switch iPad trackpad personalities from parser-type 1001 to macOS 1000.
+
+    iPadOS trackpad personalities use `parser-type = 1001` (embedded iPad pointer/gesture
+    dispatch), which produces an unnatural cursor acceleration curve on macOS. Switching
+    in-place to `1000` (exact same byte length, preserving PRELINK_INFO size) selects the
+    native macOS `MTTrackpadHIDManager` parser while keeping gestures and clicks intact.
+    """
+    import re as _re
+
+    pat = _re.compile(rb"(<key>parser-type</key>\s*<integer>)1001(</integer>)")
+    patched = 0
+    for m in pat.finditer(fk.buf):
+        val_off = m.start() + len(m.group(1))
+        fk.patch_bytes(
+            f"iokit.trackpad_parser_type_{patched}",
+            fk.off_to_va(val_off),
+            b"1000",
+            expected=b"1001",
+            note="Switch trackpad parser-type 1001 -> 1000 (native macOS MTTrackpadHIDManager)",
+        )
+        patched += 1
+    if patched == 0:
+        raise LookupError("Could not locate any parser-type=1001 trackpad personalities in PRELINK_INFO")
+
+
+def patch_mouse_personality(fk: FilesetKernel) -> None:
+    """Switch iPad Magic Mouse personalities from parser-type 2001 to macOS 2000.
+
+    All 4 iPadOS `Magic Mouse {BT,USB} iOS/tvOS Event Driver - TopCase - {617,803}`
+    personalities in `AppleTopCaseHIDEventDriver` set `parser-type = 2001` (embedded iPad
+    mouse dispatch) and `HIDScrollReportRate = 2341820` (35.7 Hz), whereas macOS 27.3
+    `AppleTopCaseDriverV2.kext` uses `2000` (native macOS `MTMouseHIDManager`, required
+    for `MouseButtonMode = TwoButton` secondary click, smart zoom, and macOS pointer
+    scaling) and `4390912` (67.0 Hz). Both replacements are exact same-length in-place
+    patches preserving `PRELINK_INFO` size.
+    """
+    import re as _re
+
+    pat_pt = _re.compile(rb"(<key>parser-type</key>\s*<integer>)2001(</integer>)")
+    patched_pt = 0
+    for m in pat_pt.finditer(fk.buf):
+        val_off = m.start() + len(m.group(1))
+        fk.patch_bytes(
+            f"iokit.mouse_parser_type_{patched_pt}",
+            fk.off_to_va(val_off),
+            b"2000",
+            expected=b"2001",
+            note="Switch Magic Mouse parser-type 2001 -> 2000 (native macOS MTMouseHIDManager)",
+        )
+        patched_pt += 1
+    if patched_pt == 0:
+        raise LookupError("Could not locate any parser-type=2001 Magic Mouse personalities in PRELINK_INFO")
+
+    pat_sr = _re.compile(rb"(<key>HIDScrollReportRate</key>\s*<integer>)2341820(</integer>)")
+    patched_sr = 0
+    for m in pat_sr.finditer(fk.buf):
+        val_off = m.start() + len(m.group(1))
+        fk.patch_bytes(
+            f"iokit.mouse_scroll_rate_{patched_sr}",
+            fk.off_to_va(val_off),
+            b"4390912",
+            expected=b"2341820",
+            note="Switch Magic Mouse HIDScrollReportRate 2341820 -> 4390912 (macOS 67 Hz)",
+        )
+        patched_sr += 1
+    if patched_sr != patched_pt:
+        raise LookupError(f"Expected {patched_pt} HIDScrollReportRate=2341820 entries, found {patched_sr}")
 
 
 def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-5638-DAF1-9E60-A5D6D0203E8F") -> None:
@@ -2701,6 +4883,132 @@ def patch_display_iomfbuuid(fk: FilesetKernel, display_uuid: str = "3392590C-563
     )
 
 
+def patch_avd_remove_ios_entitlement(fk: FilesetKernel) -> None:
+    """Remove the iOS-only `com.apple.videotoolbox.hardwarevideodecoder` gate in AppleAVD.
+
+    On iPadOS, `AppleAVDUserClient` calls
+    `this->setProperty("IOUserClientEntitlements", "com.apple.videotoolbox.hardwarevideodecoder")`.
+    macOS's `VTDecoderXPCService` does not carry that iOS entitlement (and macOS `AppleAVD` omits
+    the property), so IOKit rejects every `AppleAVDUserClient` open (`IOUC AppleAVDUserClient
+    missing entitlement`), forcing 100% CPU software decode for H.264/HEVC (Aerial wallpapers,
+    Safari video, Photos, QuickTime) and leaking `inactive, busy 1` user clients.
+
+    NOPs the single `blraa` invoking `setProperty(const char *, const char *)` (return value
+    unused; C-string literals need no release).
+    """
+    bid = "com.apple.driver.AppleAVD"
+    if bid not in fk.entries:
+        raise LookupError(f"Could not locate {bid} in fileset")
+    ent_str = b"com.apple.videotoolbox.hardwarevideodecoder"
+    s_va = fk.find_cstring(ent_str + b"\x00", bid)
+    xrefs = fk.find_adrp_add_xrefs(s_va, bid)
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to {ent_str.decode()} in {bid}, got {len(xrefs)}")
+    xr = xrefs[0]
+    # Locate the `blraa Xn, Xm` (mask 0xFFFFFC00 == 0xD73F0800) right after the ADRP+ADD.
+    call_va = None
+    for off in range(8, 0x28, 4):
+        insn = fk.read_u32(xr + off)
+        if (insn & 0xFFFFFC00) == 0xD73F0800:
+            call_va = xr + off
+            break
+    if call_va is None:
+        raise LookupError(f"Could not locate blraa after {xr:#x} in {bid}")
+    orig = fk.read_u32(call_va)
+    fk.patch_u32(
+        "media.avd_remove_ios_entitlement",
+        call_va,
+        NOP,
+        expected_insn=orig,
+        note=f"Skip iOS-only IOUserClientEntitlements ({ent_str.decode()}) in {bid}",
+    )
+
+
+def patch_agx_opengl_bundle(fk: FilesetKernel) -> None:
+    """Publish IOGLBundleName=AppleMetalOpenGLRenderer on AGXAccelerator in PRELINK_INFO.
+
+    iPadOS AGXG* personalities only advertise `IOGLESBundleName=AppleMetalGLRenderer`,
+    causing macOS OpenGL/CGL to fall back to `Apple Software Renderer` even though
+    `/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle` is present and loads
+    cleanly. Reclaims the unused Xcode `DTCompiler..DTXcodeBuild` block in-place to
+    preserve exact PRELINK_INFO length (matching `patch_display_iomfbuuid`).
+    """
+    import re as _re
+
+    m = _re.search(rb"<string>(com\.apple\.AGXG\w+)</string>", fk.buf)
+    if not m:
+        raise LookupError("Could not locate com.apple.AGXG* bundle ID in PRELINK_INFO")
+    bid = m.group(1)
+    dt_s = fk.buf.find(b"<key>DTCompiler</key>", m.start(), m.start() + 1200)
+    io_s = fk.buf.find(b"<key>IOKitPersonalities</key>", m.start(), m.start() + 2000)
+    end_s = fk.buf.find(b"<key>MinimumOSVersion</key>", io_s, io_s + 2000) if io_s >= 0 else -1
+    if dt_s < 0 or io_s < 0 or end_s < 0:
+        raise LookupError(f"Could not locate IOKitPersonalities span for {bid.decode()}")
+    orig_span = bytes(fk.buf[dt_s:end_s])
+    orig_io = bytes(fk.buf[io_s:end_s])
+    if b"<key>IOGLBundleName</key>" in orig_io:
+        return
+    needle = b"<key>IOGLESBundleName</key>"
+    if needle not in orig_io:
+        raise LookupError(f"Could not locate IOGLESBundleName in {bid.decode()}")
+    ins = b"<key>IOGLBundleName</key><string>AppleMetalOpenGLRenderer</string>" + needle
+    new_io = orig_io.replace(needle, ins, 1)
+    if len(new_io) > len(orig_span):
+        raise RuntimeError(f"{bid.decode()} IOGLBundleName patch ({len(new_io)}B) exceeds span ({len(orig_span)}B)")
+    repl = new_io + b" " * (len(orig_span) - len(new_io))
+    fk.patch_bytes(
+        "iokit.agx_opengl_bundle",
+        fk.off_to_va(dt_s),
+        repl,
+        expected=orig_span,
+        note=f"Set IOGLBundleName=AppleMetalOpenGLRenderer on {bid.decode()}",
+    )
+
+
+def patch_vm_enable_swap(fk: FilesetKernel) -> None:
+    """Switch vm_compressor_mode from 32 (iPadOS no-swap) to 4 (macOS swap-enabled).
+
+    iPadOS 27.3 XNU already compiles in full encrypted compressed swap
+    (`vm_compressor_backing_store`, `vm_swapfile_pager`, `/private/var/vm/swapfile*`,
+    ephemeral in-kernel key with no SEP dependency), defaulting `vm_compressor_mode`
+    in `__DATA_CONST` to 32 (`VM_PAGER_FREEZER_COMPRESSOR_NO_SWAP`) whereas macOS
+    (`mac13g`) sets it to 4 (`VM_PAGER_COMPRESSOR_WITH_SWAP`).
+    """
+    sva = fk.find_cstring(b'vm: "vm_compressor_mode" is %d', "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(sva, "com.apple.kernel")
+    if len(xrefs) != 1:
+        raise LookupError(f"Expected 1 xref to vm_compressor_mode log, got {len(xrefs)}")
+    xr = xrefs[0]
+    mode_va = None
+    for d in range(8, 0x40, 4):
+        va0 = xr - d
+        w0 = fk.read_u32(va0)
+        w1 = fk.read_u32(va0 + 4)
+        # adrp xR, page ; ldr wR, [xR, #imm12*4]
+        if (w0 & 0x9F000000) == 0x90000000 and (w1 & 0xFFC00000) == 0xB9400000:
+            rd = w0 & 0x1F
+            rn = (w1 >> 5) & 0x1F
+            if rd == rn and (w1 & 0x1F) == rd:
+                imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                page = (va0 & ~0xFFF) + (imm << 12)
+                off = ((w1 >> 10) & 0xFFF) * 4
+                cand = page + off
+                if fk.read_u32(cand) == 32:
+                    mode_va = cand
+                    break
+    if mode_va is None:
+        raise LookupError(f"Could not locate vm_compressor_mode=32 before {xr:#x}")
+    fk.patch_u32(
+        "vm.compressor_mode_swap",
+        mode_va,
+        4,
+        expected_insn=32,
+        note="Switch vm_compressor_mode 32 (no-swap) -> 4 (VM_PAGER_COMPRESSOR_WITH_SWAP)",
+    )
+
+
 def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     """Advertise Consumer Control (0x0C) usage page on AppleM68Buttons.
 
@@ -2757,9 +5065,10 @@ def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
     Hides Loopback, debug, reference, and tap devices while keeping Speaker (CS35L91)
     and Hawking (mic) visible. Compacts whitespace in-place to preserve PRELINK_INFO size.
     """
+    import os as _os
     import re as _re
 
-    aux_names = (
+    aux_names = [
         b"AppleLoopbackAudio",
         b"AppleAOPMCALoopbackAudio",
         b"AppleMaggieDebugAudio",
@@ -2768,7 +5077,10 @@ def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
         b"AppleVoiceAudio",
         b"AppleBasebandAudio",
         b"AppleActuatorAudio",
-    )
+    ]
+    if _os.environ.get("MACOSONIPAD_MACAUDIO", "1") == "1":
+        # Hide raw Digital Mic (AppleExternalAudio) and 16 kHz Hawking so MacAudio wraps them.
+        aux_names.extend([b"AppleExternalAudio", b"AppleHawkingAudio"])
     marker = b"<key>is private</key><true/>"
     patched = 0
     for name in aux_names:
@@ -2800,6 +5112,156 @@ def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
         patched += 1
     if patched == 0:
         raise LookupError("Could not locate any auxiliary AppleEmbeddedAudio personalities in PRELINK_INFO")
+
+    if _os.environ.get("MACOSONIPAD_MACAUDIO", "1") == "1":
+        # AppleEmbeddedAudioDevice only sets `is private` when its provider DT node carries
+        # `private` (OSData) or boot-arg `private_audio_devices` is non-zero. Redirect the
+        # `cbz x0, skip` (NULL provider property check) straight to `setProperty("is private", 1)`
+        # so MacAudio.driver wraps Speaker and hides raw Hawking without needing DT `private`
+        # on the MCA switch parent.
+        aud = "com.apple.driver.AppleEmbeddedAudio"
+        try:
+            sva = fk.find_cstring(b"private_audio_devices", aud)
+        except Exception:
+            sva = None
+        if sva is not None:
+            xrefs = fk.find_adrp_add_xrefs(sva, aud)
+            matches = [
+                xr for xr in xrefs
+                if (fk.read_u32(xr - 0x28) & 0xFF00001F) == 0xB4000000  # cbz x0, skip
+                and (fk.read_u32(xr + 0x20) & 0xFF00001F) == 0x34000008  # cbz w8, skip
+            ]
+            if len(matches) != 1:
+                raise LookupError(f"Expected 1 AppleEmbeddedAudioDevice private xref, got {len(matches)} (of {len(xrefs)})")
+            xr = matches[0]  # adrp x0, "private_audio_devices"
+            cbz_va = xr - 0x28  # cbz x0, skip (+0x70) right after OSDynamicCast(OSData, getProperty("private"))
+            set_va = xr + 0x24  # ldr x16, [x19] -> setProperty("is private", kOSBooleanTrue)
+            w_cbz = fk.read_u32(cbz_va)
+            delta = (set_va - cbz_va) // 4
+            fk.patch_u32(
+                "iokit.audio_embedded_private",
+                cbz_va,
+                0x14000000 | (delta & 0x03FFFFFF),
+                expected_insn=w_cbz,
+                note=f"Always mark AppleEmbeddedAudioDevice private for MacAudio @ {cbz_va:#x}",
+            )
+            # Also redirect the controller-side private_audio_devices check (`csel w1, ...` ->
+            # virtual `setPrivate(bool)`) and NOP `cbz w1, ret` inside `setPrivate` so Speaker
+            # and Hawking always receive `"is private" = Yes`.
+            ctrl_matches = [
+                xr for xr in xrefs
+                if (fk.read_u32(xr - 0x28) & 0xFF00001F) == 0xB4000000  # cbz x0, skip
+                and (fk.read_u32(xr + 0x1C) & 0xFFE0FC1F) == 0x1A800001  # csel w1, ...
+            ]
+            if len(ctrl_matches) == 1:
+                cxr = ctrl_matches[0]
+                c_cbz = cxr - 0x28
+                c_call = cxr + 0x20  # ldr x0, [x20, #0xd8] -> vtable setPrivate(bool)
+                fk.patch_u32(
+                    "iokit.audio_ctrl_set_private",
+                    c_cbz,
+                    0x14000000 | (((c_call - c_cbz) // 4) & 0x03FFFFFF),
+                    expected_insn=fk.read_u32(c_cbz),
+                    note=f"Always invoke setPrivate on embedded audio controller @ {c_cbz:#x}",
+                )
+            p_sva = fk.find_cstring(b"is private", aud)
+            for pxr in fk.find_adrp_add_xrefs(p_sva, aud):
+                w_prev = fk.read_u32(pxr - 8)
+                if (w_prev & 0xFF00001F) == 0x34000001:  # cbz w1, ret
+                    fk.patch_u32(
+                        "iokit.audio_set_private_always",
+                        pxr - 8,
+                        0xD503201F,  # nop
+                        expected_insn=w_prev,
+                        note=f"Force setPrivate(bool) to always set 'is private' @ {pxr - 8:#x}",
+                    )
+
+
+def patch_audio_speaker_name(fk: FilesetKernel) -> None:
+    """Rename AppleCS35L91Amp's display name string from 'CS35L91' to 'iPad'.
+
+    `AppleCS35L91Amp` exposes a 4-instruction `const char *getDeviceName()` getter
+    returning the unique `\\0CS35L91\\0` cstring (7 bytes + NUL), separate from its
+    `audio-control,cs35l91` DT match string and `AppleCS35L91Amp` IOClass. Replacing
+    in-place with `iPad\\0\\0\\0\\0` displays 'iPad' in Sound settings without shifting
+    `__TEXT`.
+    """
+    kext = "com.apple.driver.AppleCS35L91Amp"
+    if kext not in fk.entries:
+        return
+    txt = fk.entries[kext].segments["__TEXT"]
+    s_off = fk.va_to_off(txt.vmaddr)
+    region = bytes(fk.buf[s_off : s_off + txt.filesize])
+    needle = b"\x00CS35L91\x00"
+    hits: list[int] = []
+    pos = 0
+    while True:
+        idx = region.find(needle, pos)
+        if idx < 0:
+            break
+        hits.append(s_off + idx + 1)
+        pos = idx + 1
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 CS35L91 cstring in {kext}, found {len(hits)}")
+    fk.patch_bytes(
+        "iokit.audio_speaker_name",
+        fk.off_to_va(hits[0]),
+        b"iPad\x00\x00\x00\x00",
+        expected=b"CS35L91\x00",
+        note="Rename CS35L91 speaker output display name to iPad",
+    )
+
+
+def patch_battery_bpcc(fk: FilesetKernel) -> None:
+    """Default AppleSmartBatteryManagerEmbedded BPCC (pack/charger count) to 1 pack + 1 charger.
+
+    iPad Pro A12Z `t8027smc` omits the `BPCC` (`0x42504343`) SMC key (returns `0x84`
+    `kSMCKeyNotFound`) while exposing full live single-pack telemetry (`B0FC`, `B0RM`,
+    `B0AV`, `B0AC`, `B0CT`, `BRSC`, `BAPS=1`) and charger (`CHCC=1`, `CH0B/C/I/J`).
+    When `BPCC` returns `0x84`, AppleSmartBatteryManagerEmbedded leaves `numPacks=0`
+    and `numChargers=0`, setting `BatteryInstalled=0` and reporting `0/0` capacity.
+    Replace `ldrh w8, [sp, #0x38]` after the `BPCC` read with `mov w8, #0x0101`
+    (high byte = 1 pack, low byte = 1 charger).
+    """
+    kext = "com.apple.driver.AppleSmartBatteryManagerEmbedded"
+    if kext not in fk.entries:
+        return
+    te = fk.entries[kext].segments["__TEXT_EXEC"]
+    hits: list[int] = []
+    for off in range(0, te.filesize - 4, 4):
+        w0 = fk.read_u32(te.vmaddr + off)
+        w1 = fk.read_u32(te.vmaddr + off + 4)
+        # mov w1, #0x4343; movk w1, #0x4250, lsl #16 ('BPCC')
+        if w0 == 0x52886861 and w1 == 0x72A84A01:
+            hits.append(te.vmaddr + off)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 BPCC read in {kext}, got {len(hits)}: {[hex(x) for x in hits]}")
+    bpcc_va = hits[0]
+    # Walk forward past `bl readSMCKey; cbz w0, <load_va>` to `ldrh w8, [sp, #0x38]`
+    load_va = None
+    for off in range(8, 0x20, 4):
+        w = fk.read_u32(bpcc_va + off)
+        if (w & 0xFF00001F) == 0x34000000:  # cbz w0, <load_va>
+            imm19 = (w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            cand = (bpcc_va + off) + imm19 * 4
+            w_ldrh = fk.read_u32(cand)
+            w_lsr = fk.read_u32(cand + 4)
+            # ldrh w8, [sp, #imm] (0x794003E8) followed by lsr w9, w8, #8 (0x53087D09)
+            if (w_ldrh & 0xFFC003FF) == 0x794003E8 and w_lsr == 0x53087D09:
+                load_va = cand
+                break
+    if load_va is None:
+        raise LookupError(f"Could not locate BPCC `ldrh w8, [sp, #imm]; lsr w9, w8, #8` after {bpcc_va:#x}")
+    orig_ldrh = fk.read_u32(load_va)
+    fk.patch_u32(
+        "iokit.battery_bpcc_1pack_1chg",
+        load_va,
+        0x52802028,  # mov w8, #0x0101 (1 pack, 1 charger)
+        expected_insn=orig_ldrh,
+        note="Default missing SMC BPCC (0x84 on t8027smc) to 0x0101 (1 pack, 1 charger)",
+    )
 
 
 def patch_nvram_block_mac_vars(fk: FilesetKernel) -> None:
@@ -3239,6 +5701,51 @@ def patch_gethostuuid_open(fk: FilesetKernel) -> None:
     )
 
 
+def _find_corpse_allowed_pid_bl(fk: FilesetKernel) -> dict[str, int] | None:
+    """Locate `bl proc_pid` immediately before `%s[%d] Corpse allowed %d of %d\\n`."""
+    sva = fk.find_cstring(b"Corpse allowed", "com.apple.kernel")
+    xrefs = fk.find_adrp_add_xrefs(sva, "com.apple.kernel")
+    if len(xrefs) != 1:
+        return None
+    xva = xrefs[0]
+    for va in range(xva - 0x28, xva - 0x10, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm26 = w & 0x03FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            return {"bl_va": va, "bl_orig": w, "orig_va": va + (imm26 << 2)}
+    return None
+
+
+def patch_bsd_ptrace_allow_attach(fk: FilesetKernel, sc_map: dict[int, int]) -> None:
+    """Make PT_DENY_ATTACH (31) a clean no-op in sys_ptrace (#26) for bringup debugging."""
+    base = sc_map[26]
+    for va in range(base + 0x40, base + 0x140, 4):
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # cmp w8, #0x1f ; b.ne <other>
+        if (w0 & 0xFFFFFC1F) == 0x71007C1F and (w1 & 0xFF00001F) == 0x54000001:
+            # Find `tbnz wR, #7, <kill>` followed by `ldr` and `tbnz wR, #9, <unlock_ret0>`
+            for tva in range(va + 0x10, va + 0x40, 4):
+                wt = fk.read_u32(tva)
+                wt2 = fk.read_u32(tva + 8)
+                if (wt & 0xFFF80000) == 0x37380000 and (wt2 & 0xFFF80000) == 0x37480000:
+                    imm14 = (wt2 >> 5) & 0x3FFF
+                    if imm14 & (1 << 13):
+                        imm14 -= 1 << 14
+                    unlock_va = (tva + 8) + (imm14 << 2)
+                    fk.patch_u32(
+                        "bsd.ptrace_allow_attach",
+                        tva,
+                        fk.encode_b(tva, unlock_va),
+                        expected_insn=wt,
+                        note=f"Bypass PT_DENY_ATTACH (31) -> unlock & return 0 @ {unlock_va:#x}",
+                    )
+                    return
+    raise LookupError(f"Could not locate PT_DENY_ATTACH check in sys_ptrace @ {base:#x}")
+
+
 def _find_ioacc_ext_configure_power(fk: FilesetKernel) -> dict[str, int] | None:
     """Locate `bl IOAccessoryManager::configureAccessoryPower` inside extConfigurePower."""
     kid = "com.apple.iokit.IOAccessoryManager"
@@ -3258,7 +5765,31 @@ def _find_ioacc_ext_configure_power(fk: FilesetKernel) -> dict[str, int] | None:
             if imm26 & (1 << 25):
                 imm26 -= 1 << 26
             orig_va = bl_va + (imm26 << 2)
-            return {"bl_va": bl_va, "bl_orig": w2, "orig_va": orig_va}
+            cbnz_va = bl_va + 4
+            cbnz_w = fk.read_u32(cbnz_va)
+            if (cbnz_w & 0xFF00001F) != 0x35000000:  # cbnz w0, <epilogue>
+                raise AssertionError(f"Expected cbnz w0 after bl @ {bl_va:#x}, got {cbnz_w:#x}")
+            imm19 = (cbnz_w >> 5) & 0x7FFFF
+            if imm19 & (1 << 18):
+                imm19 -= 1 << 19
+            epilogue_va = cbnz_va + (imm19 << 2)
+            tail_b_va = epilogue_va - 4
+            tail_b_w = fk.read_u32(tail_b_va)
+            if (tail_b_w & 0xFC000000) != 0x14000000:  # b <post_va>
+                raise AssertionError(f"Expected tail-call b @ {tail_b_va:#x}, got {tail_b_w:#x}")
+            imm26_t = tail_b_w & 0x03FFFFFF
+            if imm26_t & (1 << 25):
+                imm26_t -= 1 << 26
+            post_va = tail_b_va + (imm26_t << 2)
+            return {
+                "bl_va": bl_va,
+                "bl_orig": w2,
+                "orig_va": orig_va,
+                "cbnz_va": cbnz_va,
+                "cbnz_orig": cbnz_w,
+                "epilogue_va": epilogue_va,
+                "post_va": post_va,
+            }
     return None
 
 
@@ -3315,6 +5846,7 @@ def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
     cave_src: str | Path | None = None,
+    single_volume: bool = True,
 ) -> FilesetKernel:
     import os
 
@@ -3332,9 +5864,12 @@ def apply_all_kernel_patches(
     patch_amfi_research_mode(fk)
     patch_amfi_dyld_policy(fk)
     patch_amfi_map_jit(fk)
+    patch_ppl_allow_map_jit(fk)
+    patch_ppl_pmap_cs_allow_untrusted(fk)
     patch_amfi_launch_constraints(fk)
     patch_amfi_vnode_check_signature(fk)
     patch_amfi_allow_adhoc(fk)
+    patch_amfi_library_validation(fk)
     patch_amfi_ce_linear_scan(fk)
     patch_apfs_ssv_livefs(fk)
     patch_apfs_unencrypted_data(fk)
@@ -3352,21 +5887,72 @@ def apply_all_kernel_patches(
     patch_iokit_iosurface_root_name(fk)
     patch_iokit_disable_dext_crash_panic(fk)
     patch_multitouch_hid_plugin(fk)
+    if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":
+        patch_stylus_hid_plugin(fk)
+    patch_trackpad_personality(fk)
+    patch_mouse_personality(fk)
     patch_display_iomfbuuid(fk)
+    patch_avd_remove_ios_entitlement(fk)
+    patch_camera_isp_load_fw(fk)
+    patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
     patch_audio_hide_aux_devices(fk)
+    patch_audio_speaker_name(fk)
+    patch_battery_bpcc(fk)
     patch_bsd_disable_pac_shared_region_id(fk)
     patch_bsd_disable_jit_fatal_exceptions(fk)
+    patch_bsd_ptrace_allow_attach(fk, sc_map)
     patch_acm_no_sep_stall(fk)
+    patch_sep_quiesce_unbooted(fk)
+    if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
+        patch_hdcp_and_hpm_no_deadlock(fk)
+    patch_lifs_no_vfs_setowner(fk)
+    patch_aks_lock_state_unlocked(fk)
     patch_watchdog_disable_timeout(fk)
+    patch_amfi_skip_seatbelt_profiles(fk)
     patch_sandbox_missing_builtin(fk)
     patch_sandbox_disable_ios_platform(fk)
     patch_vm_global_extended_va(fk)
+    patch_vm_enable_swap(fk)
     patch_nosys_no_sigsys(fk, sc_map)
-    patch_audit_and_csrctl_cave(fk, tbl_va, sc_map, Path(cave_src))
+    patch_audit_and_csrctl_cave(fk, tbl_va, sc_map, Path(cave_src), single_volume=single_volume)
+    if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
+        patch_s2idle_sleep(fk)
     patch_nvram_block_mac_vars(fk)
     if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
         patch_debug_exception_triage(fk)
+
+    kextport_env = os.environ.get("MACOSONIPAD_KEXTPORT", "").strip()
+    if kextport_env and kextport_env != "0":
+        from patcher.kextport import port_kexts, verify_kextport
+
+        kp_names = (
+            [
+                "IOBluetoothFamily",
+                "AppleVPCredentialManager",
+                "AppleVPKeyStore",
+                "AppleEncryptedArchive",
+                "IOBluetoothHIDDriver",
+                "AppleBluetoothMultitouch",
+                "AppleHIDMouse",
+                "AppleBluetoothHIDMouse",
+            ]
+            if kextport_env == "1"
+            else [n.strip() for n in kextport_env.split(",") if n.strip()]
+        )
+        from patcher.config import get_scratch_dir
+
+        sym_p = Path(
+            os.environ.get("MACOSONIPAD_SYMMAP")
+            or (get_scratch_dir() / "symmap_24C69_ipad8b.json")
+        )
+        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p if sym_p.is_file() else None, verbose=True)
+        kp_ver = verify_kextport(fk, kp_names)
+        print(
+            f"  kextport: {kp_res['ported']} "
+            f"(exec_used={kp_res['exec_used']:#x}, data_grow={kp_res['data_grow']:#x}, "
+            f"fixups={kp_ver['fixups_verified']})"
+        )
 
     if not fk.verify_corecrypto_fips():
         raise AssertionError("Patched kernelcache corrupted corecrypto FIPS HMAC!")

@@ -1,0 +1,203 @@
+/*
+ * arm64_emu_ext_cave.c — Secondary EL0 ARMv8.5+ instruction emulator cave
+ *
+ * macos_compat_cave.c is pinned to a 0x2FC0-byte slot in
+ * com.apple.kernel.__TEXT_EXEC; this companion cave occupies a separate zero
+ * run in the same segment and runs right before sleh_undef_emulate_trampoline
+ * on EC=0x00 traps.
+ *
+ * Currently emulates:
+ *   - FEAT_FRINTTS (ARMv8.5-A): FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
+ *     (scalar single/double and AdvSIMD 2S/4S/2D), emitted unconditionally by
+ *     macOS arm64e JavaScriptCore JIT (DFG/FTL/B3) and absent on A12Z (v8.3-A).
+ *
+ * Compiled with -mgeneral-regs-only -Oz (no FP/SIMD register usage in EL1).
+ */
+
+#include <stdint.h>
+
+extern int copyin(uint64_t uaddr, void *kaddr, uint64_t len);
+extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
+                                 uint64_t lr, uint64_t x16, uint64_t x17);
+extern void sleh_undef_prev_trampoline(void);
+extern void sleh_sync_clean_exit(void);
+
+/* Round IEEE-754 binary32 (is_f64=0) or binary64 (is_f64=1) to integer per
+ * ARMv8.5-A FPRoundIntN(op, N, rmode):
+ *   - N is 32 (is_64=0) or 64 (is_64=1).
+ *   - rm is 0=RN (ties to even), 1=RP (+inf), 2=RM (-inf), 3=RZ (toward 0).
+ *   - NaN, +/-Inf, and any value whose rounded result is outside
+ *     [-2^(N-1), 2^(N-1) - 1] return exact -2^(N-1).
+ *   - Zero preserves sign.
+ */
+static uint64_t frintn_bits(uint64_t bits, int is_f64, int is_64, uint32_t rm) {
+    uint32_t ebits = is_f64 ? 11u : 8u;
+    uint32_t mbits = is_f64 ? 52u : 23u;
+    int32_t  bias  = is_f64 ? 1023 : 127;
+    int32_t  limit_exp = is_64 ? 63 : 31; /* N - 1 */
+
+    uint64_t sign_shift = (uint64_t)(ebits + mbits);
+    uint64_t sign = (bits >> sign_shift) & 1ULL;
+    uint64_t emask = (1ULL << ebits) - 1ULL;
+    uint64_t mmask = (1ULL << mbits) - 1ULL;
+    uint32_t raw_exp = (uint32_t)((bits >> mbits) & emask);
+    uint64_t frac = bits & mmask;
+
+    /* Exact -2^(N-1) encoding in the same FP format. */
+    uint64_t neg_min = (1ULL << sign_shift) | ((uint64_t)(uint32_t)(bias + limit_exp) << mbits);
+
+    /* NaN or Inf -> -2^(N-1) */
+    if (raw_exp == (uint32_t)emask) {
+        return neg_min;
+    }
+
+    /* +0.0 / -0.0 -> preserve sign */
+    if (raw_exp == 0u && frac == 0ULL) {
+        return sign << sign_shift;
+    }
+
+    /* Subnormal: |x| < 2^(1-bias) < 0.5, nonzero */
+    if (raw_exp == 0u) {
+        int inc = (rm == 1u && !sign) || (rm == 2u && sign);
+        if (!inc) return sign << sign_shift;
+        return (sign << sign_shift) | ((uint64_t)(uint32_t)bias << mbits);
+    }
+
+    int32_t exp = (int32_t)raw_exp - bias;
+
+    /* |x| >= 2^(N-1): either exact -2^(N-1) (returns neg_min) or overflow (returns neg_min). */
+    if (exp >= limit_exp) {
+        return neg_min;
+    }
+
+    /* Already an exact integer and strictly within (-2^(N-1), 2^(N-1)). */
+    if (exp >= (int32_t)mbits) {
+        return bits;
+    }
+
+    /* 0 < |x| < 1 */
+    if (exp < 0) {
+        int inc = 0;
+        if (rm == 0u) {
+            inc = (exp == -1 && frac != 0ULL); /* ties (0.5) go to even 0 */
+        } else if (rm == 1u) {
+            inc = !sign;
+        } else if (rm == 2u) {
+            inc = (int)sign;
+        }
+        if (!inc) return sign << sign_shift;
+        return (sign << sign_shift) | ((uint64_t)(uint32_t)bias << mbits);
+    }
+
+    /* 0 <= exp < mbits */
+    uint32_t shift = mbits - (uint32_t)exp;
+    uint64_t sig = (1ULL << mbits) | frac;
+    uint64_t int_part = sig >> shift;
+    uint64_t rem = sig & ((1ULL << shift) - 1ULL);
+
+    if (rem != 0ULL) {
+        int inc = 0;
+        if (rm == 0u) {
+            uint64_t half = 1ULL << (shift - 1u);
+            inc = (rem > half) || (rem == half && (int_part & 1ULL));
+        } else if (rm == 1u) {
+            inc = !sign;
+        } else if (rm == 2u) {
+            inc = (int)sign;
+        }
+        if (inc) int_part++;
+    }
+
+    /* Rounded to +/-2^(N-1) -> -2^(N-1) either way (exact neg or pos overflow). */
+    if (int_part == (1ULL << (uint32_t)limit_exp)) {
+        return neg_min;
+    }
+
+    uint64_t shifted = int_part << shift;
+    if (shifted == (1ULL << (mbits + 1u))) {
+        exp++;
+        shifted = 0ULL;
+    }
+    return (sign << sign_shift) | ((uint64_t)(uint32_t)(exp + bias) << mbits) | (shifted & mmask);
+}
+
+int emulate_arm64_ext_el0(void *state_ptr) {
+    char *st = (char *)state_ptr;
+    if (*(const uint32_t *)st != 0x15u) return 0; /* ARM_SAVED_STATE64 */
+    uint32_t cpsr = *(const uint32_t *)(st + 0x110u);
+    if ((cpsr & 0x0Cu) != 0u) return 0;           /* EL0 only */
+
+    uint64_t pc = *(const uint64_t *)(st + 0x108u);
+    uint32_t w = 0;
+    if (copyin(pc, &w, 4u) != 0) return 0;
+
+    int is_scalar = ((w & 0xFFBE7C00u) == 0x1E284000u);
+    int is_vec    = ((w & 0x9FBFEC00u) == 0x0E21E800u);
+    if (!is_scalar && !is_vec) return 0;
+
+    uint32_t fpcr = *(const volatile uint32_t *)(st + 0x344u);
+    uint32_t fpcr_rm = (fpcr >> 22) & 3u;
+
+    uint32_t rn = (w >> 5) & 31u;
+    uint32_t rd = w & 31u;
+    const volatile uint64_t *src = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
+    volatile uint64_t *dst = (volatile uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
+
+    uint64_t s0 = src[0], s1 = src[1];
+    uint64_t d0 = 0ULL, d1 = 0ULL;
+
+    if (is_scalar) {
+        int is_f64 = (int)((w >> 22) & 1u);
+        int is_exact = (int)((w >> 15) & 1u);
+        int is_64 = (int)((w >> 16) & 1u);
+        uint32_t rm = is_exact ? fpcr_rm : 3u;
+        uint64_t in = is_f64 ? s0 : (s0 & 0xFFFFFFFFULL);
+        d0 = frintn_bits(in, is_f64, is_64, rm);
+    } else {
+        int q = (int)((w >> 30) & 1u);
+        int is_exact = (int)((w >> 29) & 1u);
+        int is_f64 = (int)((w >> 22) & 1u);
+        int is_64 = (int)((w >> 12) & 1u);
+        if (is_f64 && !q) return 0; /* 1D reserved */
+        uint32_t rm = is_exact ? fpcr_rm : 3u;
+        if (is_f64) {
+            d0 = frintn_bits(s0, 1, is_64, rm);
+            d1 = frintn_bits(s1, 1, is_64, rm);
+        } else {
+            uint64_t l0 = frintn_bits(s0 & 0xFFFFFFFFULL, 0, is_64, rm);
+            uint64_t l1 = frintn_bits(s0 >> 32,           0, is_64, rm);
+            d0 = l0 | (l1 << 32);
+            if (q) {
+                uint64_t l2 = frintn_bits(s1 & 0xFFFFFFFFULL, 0, is_64, rm);
+                uint64_t l3 = frintn_bits(s1 >> 32,           0, is_64, rm);
+                d1 = l2 | (l3 << 32);
+            }
+        }
+    }
+
+    dst[0] = d0;
+    dst[1] = d1;
+
+    uint64_t new_pc = pc + 4u;
+    *(uint64_t *)(st + 0x108u) = new_pc;
+    uint64_t lr  = *(const uint64_t *)(st + 0xF8u);
+    uint64_t x16 = *(const uint64_t *)(st + 0x88u);
+    uint64_t x17 = *(const uint64_t *)(st + 0x90u);
+    ml_sign_thread_state(st, new_pc, (uint64_t)cpsr, lr, x16, x17);
+    return 1;
+}
+
+__attribute__((naked)) void arm64_emu_ext_trampoline(void) {
+    __asm__ volatile(
+        "stp  x29, x30, [sp, #-32]!\n"
+        "str  x0, [sp, #16]\n"
+        "bl   emulate_arm64_ext_el0\n"
+        "cbnz w0, 1f\n"
+        "ldr  x0, [sp, #16]\n"
+        "ldp  x29, x30, [sp], #32\n"
+        "b    sleh_undef_prev_trampoline\n"
+        "1:\n"
+        "ldp  x29, x30, [sp], #32\n"
+        "b    sleh_sync_clean_exit\n"
+    );
+}

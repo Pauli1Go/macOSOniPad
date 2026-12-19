@@ -1646,7 +1646,13 @@ def append_fixups_command(buf, dataoff, datasize):
                     if cmd not in (LC_FUNCTION_STARTS, LC_DATA_IN_CODE)]
     header = b"".join(data for _, data in commands)
     if 32 + len(header) + 16 + signing_room > first_section:
-        raise SystemExit(f"no header room including codesign: first_sec={first_section:#x}")
+        commands = [(cmd, data) for cmd, data in commands
+                    if cmd not in (0x2A, 0x0B)]  # LC_SOURCE_VERSION, LC_DYSYMTAB
+        header = b"".join(data for _, data in commands)
+    if 32 + len(header) + 16 + signing_room > first_section:
+        raise SystemExit(
+            f"no header room including codesign: need={32+len(header)+16+signing_room:#x} first_sec={first_section:#x}"
+        )
     header += struct.pack("<IIII", LC_DYLD_CHAINED_FIXUPS, 16, dataoff, datasize)
     buf[32:32 + max(old_size, len(header))] = header + bytes(max(0, old_size - len(header)))
     struct.pack_into("<II", buf, 16, len(commands) + 1, len(header))

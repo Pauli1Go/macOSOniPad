@@ -5,7 +5,13 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+_ENV_SYSTEM_SPEC="${SYSTEM_SPEC:-}"
+_ENV_DATA_SPEC="${DATA_SPEC:-}"
+_ENV_PREBOOT_SPEC="${PREBOOT_SPEC:-}"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
+[ -n "$_ENV_SYSTEM_SPEC" ] && SYSTEM_SPEC="$_ENV_SYSTEM_SPEC"
+[ -n "$_ENV_DATA_SPEC" ] && DATA_SPEC="$_ENV_DATA_SPEC"
+[ -n "$_ENV_PREBOOT_SPEC" ] && PREBOOT_SPEC="$_ENV_PREBOOT_SPEC"
 
 NAME="${1:-macos27.3-${BOARD}}"
 OUT="$REPO/out/boot/$NAME"
@@ -23,6 +29,7 @@ make -C "$REPO/shims" all
 echo "[2/5] Patching iBSS, iBEC, DeviceTree, TrustCache v2, and KernelCache..."
 "$PYTHON" - "$REPO" "$SCRATCH_DIR" "$MAC_FW" "$OUT" "$BOARD" "$BOOT_ARGS" "${SYSTEM_SPEC:-}" "${IBSS_FALLBACK_RAW:-}" "${IBEC_FALLBACK_RAW:-}" "$G9G12_RETAG" "${FILLER_IM4M:-}" "${SYSTEM_UUID:-61706673-7575-6964-0000-766F6C756D07}" <<'PY'
 import hashlib
+import os
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -59,7 +66,11 @@ dt_changes = patch_devicetree_for_macos(
     paths["dtree"],
     out / "devicetree.raw",
     system_spec=system_spec or None,
-    single_volume=True,
+    data_spec=os.environ.get("DATA_SPEC") or None,
+    preboot_spec=os.environ.get("PREBOOT_SPEC") or None,
+    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "single") != "split"),
+    enable_aop=(os.environ.get("MACOSONIPAD_ENABLE_AOP", "1") == "1"),
+    enable_macaudio=(os.environ.get("MACOSONIPAD_MACAUDIO", "1") == "1"),
     boot_uuid=system_uuid or None,
     boot_manifest_hash=bmh,
 )
@@ -80,10 +91,25 @@ extras = [
     repo / "out/shims/apfs_boot_util",
     repo / "out/shims/set_default_audio",
     repo / "out/shims/mt_probe",
+    repo / "out/shims/smc_dump",
+    repo / "out/shims/ipad_buttond",
+    repo / "out/shims/cameracaptured_h10",
+    repo / "out/shims/libAppleCVHWA_ipad.dylib",
+    repo / "out/shims/AccessoryiAP2Shim",
+    repo / "out/shims/awc_enable",
+    repo / "out/shims/pencil_pair",
+    repo / "out/shims/pencil_hid_bridge",
+    repo / "out/shims/libbt_btsync.dylib",
+    repo / "out/shims/libbtleserver_stub.dylib",
 ]
 kb_bin = repo / "out/keyboard/iPadKeyboard.app/Contents/MacOS/iPadKeyboard"
 if kb_bin.is_file():
     extras.append(kb_bin)
+transplanted_dir = scratch_dir / "transplanted"
+if transplanted_dir.is_dir():
+    for p in sorted(transplanted_dir.iterdir()):
+        if p.is_file() and not p.name.startswith("._"):
+            extras.append(p)
 extra_cdhashes: list[bytes] = []
 if g9g12_dir and Path(g9g12_dir).is_dir():
     for p in sorted(Path(g9g12_dir).iterdir()):
@@ -99,7 +125,7 @@ if g9g12_dir and Path(g9g12_dir).is_dir():
 if not extra_cdhashes:
     # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01 & .05)
     extra_cdhashes = [
-        bytes.fromhex("82838a1987ec1862448ad5d0cb9cebdf52f0f224"),
+        bytes.fromhex("4a88c7cb30a712f97bd26e64670514ea7671e259"),
         bytes.fromhex("1657f5ab7c909af3ac810c24cf5b848106f408ee"),
     ]
 # Optionally stage & re-sign host Apple CLT debugserver with task_for_pid-allow for remote LLDB
@@ -141,6 +167,7 @@ print(
 fk = apply_all_kernel_patches(
     paths["kernel"],
     out / "kernelcache.raw",
+    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "single") != "split"),
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")

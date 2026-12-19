@@ -12,7 +12,7 @@ IB="${IPAD_BUILD:-24C69}"
 MB="${MAC_BUILD:-26C62}"
 mkdir -p "$FW/ipad_${IB}" "$FW/mac_${MB}" "$FW/dec/ipad_${IB}" "$FW/dec/mac_${MB}"
 
-IPAD_PAT="^(BuildManifest\\.plist|Restore\\.plist|kernelcache\\.release\\.ipad8b|Firmware/dfu/iB(SS|EC)\\.(j417|j420)\\.RELEASE\\.im4p|Firmware/all_flash/DeviceTree\\.(j417|j418|j420|j421)ap\\.im4p|Firmware/agx/armfw_g11g\\.im4p|Firmware/SmartIOFirmware_ASCv2\\.im4p|Firmware/.*\\.trustcache)\$"
+IPAD_PAT="^(BuildManifest\\.plist|Restore\\.plist|kernelcache\\.release\\.ipad8b|Firmware/dfu/iB(SS|EC)\\.(j417|j420)\\.RELEASE\\.im4p|Firmware/all_flash/DeviceTree\\.(j417|j418|j420|j421)ap\\.im4p|Firmware/agx/armfw_g11g\\.im4p|Firmware/SmartIOFirmware_ASCv2\\.im4p|Firmware/AOP/aopfw-ipad8baop\\.RELEASE\\.im4p|Firmware/isp_bni/adc-petra-j4x\\.im4p|Firmware/ave/AppleAVE2FW_H11G\\.im4p|Firmware/ane/h11_ane_fw_pontus_release\\.im4p|Firmware/.*\\.trustcache)\$"
 MAC_PAT="^(BuildManifest\\.plist|kernelcache\\.release\\.mac13g|Firmware/all_flash/DeviceTree\\.j293ap\\.im4p|Firmware/.*\\.trustcache)\$"
 
 if [ -f "$IPAD_IPSW" ]; then

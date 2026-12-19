@@ -136,6 +136,9 @@ def patch_devicetree_for_macos(
     single_volume: bool = True,
     boot_uuid: str | None = None,
     boot_manifest_hash: str | None = None,
+    preboot_spec: str | None = None,
+    enable_aop: bool = False,
+    enable_macaudio: bool = False,
 ) -> list[str]:
     """Apply macOS 27.3 DeviceTree mutations onto an iPadOS 27.3 ADT."""
     raw = Path(in_path).read_bytes()
@@ -232,9 +235,36 @@ def patch_devicetree_for_macos(
         changes.append(f"/chosen/boot-objects-path = {bop}")
 
     asmb = chosen.ensure_child("asmb")
-    asmb.set_prop("lp-sip0", struct.pack("<Q", 0))
-    asmb.set_prop("lp-sip1", struct.pack("<Q", 1))  # CSR_ALLOW_UNAUTHENTICATED_ROOT
-    changes.append("/chosen/asmb/lp-sip0 = 0, lp-sip1 = 1")
+    asmb.set_prop("lp-sip0", struct.pack("<Q", 0x7EF))  # SIP disabled (bit 0x10 cleared)
+    asmb.set_prop("lp-sip1", struct.pack("<Q", 1))      # CSR_ALLOW_UNAUTHENTICATED_ROOT (0x800) -> 0xfef total
+    changes.append("/chosen/asmb/lp-sip0 = 0x7ef, lp-sip1 = 1")
+
+    if enable_aop:
+        aop_nub = root.resolve("/arm-io/aop/iop-aop-nub")
+        if aop_nub is not None:
+            before = len(aop_nub.props)
+            aop_nub.props = [p for p in aop_nub.props if p.name != "disable-in-restore"]
+            if len(aop_nub.props) != before:
+                changes.append("/arm-io/aop/iop-aop-nub: removed disable-in-restore (opt-in AOP)")
+
+    if enable_macaudio:
+        # Mark raw IOAudio2 audio-data endpoints private so HALS_IOA2Manager skips them and
+        # MacAudio.driver wraps Speaker / Digital Mic via GenericDSPDatabase.plist (volume + DSP).
+        def _mark_audio_private(node) -> int:
+            cnt = 0
+            for p in node.props:
+                if p.name == "device_type" and p.value == b"audio-data\x00":
+                    node.set_prop("private", struct.pack("<I", 1))
+                    cnt += 1
+                    break
+            for ch in node.children:
+                cnt += _mark_audio_private(ch)
+            return cnt
+
+        arm_io = root.resolve("/arm-io")
+        if arm_io is not None:
+            n_priv = _mark_audio_private(arm_io)
+            changes.append(f"/arm-io/**/audio-data: marked {n_priv} node(s) private=1 (opt-in MacAudio DSP)")
 
     fstab = root.resolve("/filesystems/fstab")
     if fstab is not None:
@@ -271,15 +301,43 @@ def patch_devicetree_for_macos(
                 "/chosen/sepfw-load-at-boot = 0, protected-data-access = 0 (skip Mac iSCPreboot SEP reload)"
             )
         else:
+            if not system_spec or not data_spec:
+                raise ValueError(
+                    "Split-volume layout requires explicit system_spec and data_spec "
+                    "to prevent mounting stock iPadOS System/Data volumes by role"
+                )
+            # Keep only explicitly targeted macOS volumes (never mount stock iPadOS
+            # xART, Update, Hardware, or Preboot unless an explicit preboot_spec is given).
+            kept = []
             for entry in fstab.children:
-                if entry.name == "system-vol" and system_spec:
+                if entry.name == "system-vol":
                     entry.set_prop("vol.fs_spec", system_spec.encode("ascii") + b"\x00")
+                    entry.set_prop("vol.fs_file", b"/\x00")
+                    entry.set_prop("vol.fs_type", b"ro\x00")
                     entry.set_prop("vol.fs_mntopts", b"\x00")
-                    changes.append(f"/filesystems/fstab/system-vol vol.fs_spec = {system_spec}")
-                elif entry.name == "data-vol" and data_spec:
+                    kept.append(entry)
+                    changes.append(f"/filesystems/fstab/system-vol -> / (ro, spec={system_spec})")
+                elif entry.name == "data-vol":
                     entry.set_prop("vol.fs_spec", data_spec.encode("ascii") + b"\x00")
-                    entry.set_prop("vol.fs_mntopts", b"\x00")
-                    changes.append(f"/filesystems/fstab/data-vol vol.fs_spec = {data_spec}")
+                    entry.set_prop("vol.fs_file", b"/System/Volumes/Data\x00")
+                    entry.set_prop("vol.fs_type", b"rw\x00")
+                    entry.set_prop("vol.fs_mntopts", b"nodev\x00")
+                    kept.append(entry)
+                    changes.append(f"/filesystems/fstab/data-vol -> /System/Volumes/Data (rw, spec={data_spec})")
+                elif entry.name == "preboot-vol" and preboot_spec:
+                    entry.set_prop("vol.fs_spec", preboot_spec.encode("ascii") + b"\x00")
+                    entry.set_prop("vol.fs_file", b"/System/Volumes/Preboot\x00")
+                    entry.set_prop("vol.fs_type", b"rw\x00")
+                    entry.set_prop("vol.fs_mntopts", b"nosuid,nodev,nobrowse\x00")
+                    kept.append(entry)
+                    changes.append(f"/filesystems/fstab/preboot-vol -> /System/Volumes/Preboot (rw, spec={preboot_spec})")
+            fstab.children = kept
+            # Still prune xART/SEP auto-boot until iSCPreboot/gigalocker support is implemented
+            sep_nub = root.resolve("/arm-io/sep/iop-sep-nub")
+            if sep_nub is not None:
+                sep_nub.children = [c for c in sep_nub.children if c.name != "xART"]
+            chosen.set_prop("sepfw-load-at-boot", struct.pack("<I", 0))
+            chosen.set_prop("protected-data-access", struct.pack("<I", 0))
 
     out_bytes = serialize_adt(root)
     # Re-parse to guarantee structural validity

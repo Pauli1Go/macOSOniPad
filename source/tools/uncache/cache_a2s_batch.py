@@ -24,17 +24,15 @@ from DyldExtractor.dyld.dyld_structs import dyld_cache_header
 from DyldExtractor.dyld.dyld_trie import ReadExports
 
 
-def resolve_stub(cache, address, depth=0):
-    """Recognize cache branch-island stubs.
+def resolve_stub_hops(cache, address, depth=0):
+    """Recognize cache branch-island stubs and return all candidate hops in order.
 
-    Returns:
-      ("slot", got_va)     for indirect stubs loading a pointer from a slide-v5 slot
-      ("direct", target_va) for direct PC-relative stubs (`adrp; add; br` or `b`)
-      None                 if not a recognized stub
+    Returns a list of ("slot", got_va) or ("direct", target_va) tuples (nearest first),
+    so callers match the first exported symbol without overshooting into an internal tail call.
     """
     converted = cache.convertAddr(address)
     if not converted or depth > 6:
-        return None
+        return []
     offset, context = converted
     words = context.readFormat("<IIII", offset)
     # Direct unconditional B
@@ -43,32 +41,58 @@ def resolve_stub(cache, address, depth=0):
         if displacement & 0x2000000:
             displacement -= 0x4000000
         target = address + displacement * 4
-        nested = resolve_stub(cache, target, depth + 1)
-        return nested if nested is not None else ("direct", target)
+        return [("direct", target)] + resolve_stub_hops(cache, target, depth + 1)
     registers, loads = {}, {}
     for i, word in enumerate(words):
+        pc = address + i * 4
         if word & 0x9F000000 == 0x90000000:  # ADRP
             immediate = ((word >> 29) & 3) | (((word >> 5) & 0x7FFFF) << 2)
             if immediate & 0x100000:
                 immediate -= 0x200000
-            registers[word & 31] = ((address + i * 4) & ~0xFFF) + immediate * 4096
+            registers[word & 31] = (pc & ~0xFFF) + immediate * 4096
+        elif word & 0x9F000000 == 0x10000000:  # ADR
+            immediate = ((word >> 29) & 3) | (((word >> 5) & 0x7FFFF) << 2)
+            if immediate & 0x100000:
+                immediate -= 0x200000
+            registers[word & 31] = pc + immediate
+        elif word & 0xFF800000 == 0xD2800000:  # MOVZ Xd, #imm16, lsl #shift
+            hw = (word >> 21) & 3
+            registers[word & 31] = ((word >> 5) & 0xFFFF) << (hw * 16)
+        elif word & 0xFF800000 == 0xF2800000:  # MOVK Xd, #imm16, lsl #shift
+            hw = (word >> 21) & 3
+            rd = word & 31
+            cur = registers.get(rd, 0) & ~(0xFFFF << (hw * 16))
+            registers[rd] = cur | (((word >> 5) & 0xFFFF) << (hw * 16))
         elif word & 0xFFC00000 == 0x91000000 and (word >> 5) & 31 in registers:  # ADD imm
             registers[word & 31] = registers[(word >> 5) & 31] + ((word >> 10) & 0xFFF)
+        elif word & 0x3F200000 == 0x0B000000 and (word & 0x80000000):  # ADD/SUB shifted reg (64-bit)
+            rn, rm = (word >> 5) & 31, (word >> 16) & 31
+            if rn in registers and rm in registers:
+                shift_type = (word >> 22) & 3
+                imm6 = (word >> 10) & 0x3F
+                val = registers[rm]
+                if shift_type == 0:
+                    val <<= imm6
+                elif shift_type == 1:
+                    val >>= imm6
+                if word & 0x40000000:  # SUB
+                    registers[word & 31] = (registers[rn] - val) & 0xFFFFFFFFFFFFFFFF
+                else:  # ADD
+                    registers[word & 31] = (registers[rn] + val) & 0xFFFFFFFFFFFFFFFF
         elif word & 0xFFC00000 == 0xF9400000 and (word >> 5) & 31 in registers:  # LDR Xd, [Xn, #uimm*8]
             loads[word & 31] = registers[(word >> 5) & 31] + ((word >> 10) & 0xFFF) * 8
         elif word & 0xFFFFFC00 == 0xD71F0800:  # BRAA / BRAB
             rn = (word >> 5) & 31
             if rn in loads:
-                return ("slot", loads[rn])
+                return [("slot", loads[rn])]
         elif word & 0xFFFFFC1F == 0xD61F0000:  # BR Xn
             rn = (word >> 5) & 31
             if rn in loads:
-                return ("slot", loads[rn])
+                return [("slot", loads[rn])]
             if rn in registers:
                 target = registers[rn]
-                nested = resolve_stub(cache, target, depth + 1)
-                return nested if nested is not None else ("direct", target)
-    return None
+                return [("direct", target)] + resolve_stub_hops(cache, target, depth + 1)
+    return []
 
 
 def selector_stub(cache, address):
@@ -131,25 +155,30 @@ def exported_symbols(cache_path, wanted):
                     if selector:
                         selector_stubs[address] = selector
                         continue
-                    stub = resolve_stub(cache, address)
-                    if stub is not None:
-                        kind, target = stub
-                        if kind == "direct":
-                            stub_destinations[address] = target
-                        else:
-                            conv_slot = cache.convertAddr(target)
-                            if conv_slot:
-                                slot_offset, slot_context = conv_slot
-                                for info in mappings:
-                                    if info.slideInfo.version == 5 and info.mapping.address <= target < info.mapping.address + info.mapping.size:
-                                        raw = slot_context.readFormat("<Q", slot_offset)[0]
-                                        stub_destinations[address] = slide_info.decodeV5Pointer(raw, info.slideInfo.value_add)[0]
-                                        break
+                    hops = resolve_stub_hops(cache, address)
+                    if hops:
+                        resolved_hops = []
+                        for kind, target in hops:
+                            if kind == "direct":
+                                resolved_hops.append(target)
+                            else:
+                                conv_slot = cache.convertAddr(target)
+                                if conv_slot:
+                                    slot_offset, slot_context = conv_slot
+                                    for info in mappings:
+                                        if info.mapping.address <= target < info.mapping.address + info.mapping.size:
+                                            if info.slideInfo.version == 5 and target % 8 == 0:
+                                                raw = slot_context.readFormat("<Q", slot_offset)[0]
+                                                resolved_hops.append(slide_info.decodeV5Pointer(raw, info.slideInfo.value_add)[0])
+                                            break
+                        if resolved_hops:
+                            stub_destinations[address] = resolved_hops
                         continue
                     raw_string = bytes(context.getBytes(offset, 256)).split(b"\0")[0]
                     if raw_string and all(32 <= byte < 127 for byte in raw_string):
                         strings.add(address)
-            interesting = (wanted | set(destinations.values()) | set(stub_destinations.values())
+            interesting = (wanted | set(destinations.values())
+                           | {t for ts in stub_destinations.values() for t in ts}
                            | {target for target, _ in selector_stubs.values()})
             names = {}
             for image in cache.images:
@@ -193,8 +222,11 @@ def exported_symbols(cache_path, wanted):
                     if name != "_OBJC_CLASS_$_Protocol":
                         name = "__got." + name
                     result[address] = name, image_path
-                elif stub_destinations.get(address) in names:
-                    result[address] = names[stub_destinations[address]]
+                elif address in stub_destinations:
+                    for t in stub_destinations[address]:
+                        if t in names:
+                            result[address] = names[t]
+                            break
                 elif address in selector_stubs:
                     target, selector = selector_stubs[address]
                     if names.get(target, (None,))[0] == "_objc_msgSend":
@@ -265,15 +297,18 @@ def main():
             query_addrs = set()
             for a in still_missing:
                 if a in stub_dests:
-                    query_addrs.add(stub_dests[a])
+                    query_addrs.update(stub_dests[a])
                 elif a in got_dests:
                     query_addrs.add(got_dests[a])
                 else:
                     query_addrs.add(a)
             direct = batch_resolve_direct(a2sb_bin, args.dsc, query_addrs)
             for a in still_missing:
-                if a in stub_dests and stub_dests[a] in direct:
-                    symbols[a] = direct[stub_dests[a]]
+                if a in stub_dests:
+                    for t in stub_dests[a]:
+                        if t in direct:
+                            symbols[a] = direct[t]
+                            break
                 elif a in got_dests and got_dests[a] in direct:
                     nm, img = direct[got_dests[a]]
                     if nm != "_OBJC_CLASS_$_Protocol":

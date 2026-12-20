@@ -277,6 +277,13 @@ class FilesetKernel:
         Strictly avoids __KLD (freed post-boot), __PPLTEXT, __PPLTRAMP, and __LAST.
         """
         kseg = self.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+        # Collect forbidden sub-ranges inside outer __TEXT_EXEC (freed or PPL-protected).
+        forbidden_names = {"__KLD", "__PPLTEXT", "__PPLTRAMP", "__LAST", "__INITCODE"}
+        forbidden_ranges: list[tuple[int, int]] = []
+        for entry in self.entries.values():
+            for sname, s in entry.segments.items():
+                if sname in forbidden_names:
+                    forbidden_ranges.append((s.vmaddr, s.vmaddr + s.vmsize))
         # Scan com.apple.kernel.__TEXT_EXEC first; if none fits (e.g. A13 24C65),
         # fall back to outer MH_FILESET __TEXT_EXEC inter-kext page-alignment padding.
         candidates = [kseg] + [s for s in self.segments if s.name == "__TEXT_EXEC"]
@@ -299,7 +306,7 @@ class FilesetKernel:
                         cand = run_lo
                         while cand + need <= run_hi:
                             overlap = False
-                            for alo, ahi in self._allocated_caves:
+                            for alo, ahi in (*self._allocated_caves, *forbidden_ranges):
                                 if not (cand + need <= alo or cand >= ahi):
                                     cand = ((ahi + align - 1) // align) * align
                                     overlap = True

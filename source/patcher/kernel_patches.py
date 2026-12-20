@@ -671,8 +671,8 @@ def patch_bsd_rootvp_unsealed(fk: FilesetKernel) -> None:
     )
 
 
-def patch_bsd_allow_root_rw_remount(fk: FilesetKernel) -> None:
-    """Allow MNT_UPDATE ro->rw remount on `/` (bypass MNTK_LOCKED_RDONLY EPERM in mount_common)."""
+def patch_bsd_allow_root_rw_remount(fk: FilesetKernel, allow_root_rw: bool = True) -> None:
+    """Stop forcing MNT_NOSUID on mounts; optionally allow MNT_UPDATE ro->rw remount on `/`."""
     sva = fk.find_cstring(
         b"mount_common(): mount of %s filesystem failed", "com.apple.kernel"
     )
@@ -705,13 +705,14 @@ def patch_bsd_allow_root_rw_remount(fk: FilesetKernel) -> None:
     if len(hits) != 1:
         raise LookupError(f"Expected 1 MNTK_LOCKED_RDONLY gate in mount_common, got {len(hits)}")
     va, orig, tgt = hits[0]
-    fk.patch_u32(
-        "bsd.allow_root_rw_remount",
-        va,
-        NOP,
-        expected_insn=orig,
-        note=f"Allow MNT_UPDATE ro->rw remount of / (skip MNTK_LOCKED_RDONLY EPERM -> {tgt:#x})",
-    )
+    if allow_root_rw:
+        fk.patch_u32(
+            "bsd.allow_root_rw_remount",
+            va,
+            NOP,
+            expected_insn=orig,
+            note=f"Allow MNT_UPDATE ro->rw remount of / (skip MNTK_LOCKED_RDONLY EPERM -> {tgt:#x})",
+        )
 
     # Also stop mount_common() from unconditionally forcing MNT_NOSUID (0x8) on every mount
     # (TARGET_OS_IPHONE `mp->mnt_flag |= MNT_NOSUID`), so /usr/bin/login (Terminal) and sudo work.
@@ -738,9 +739,9 @@ def patch_bsd_allow_root_rw_remount(fk: FilesetKernel) -> None:
         note=f"Stop forcing MNT_NOSUID on mounts (orr w{nrd}, w{nrn}, #8 -> mov w{nrd}, w{nrn})",
     )
 
-    # Also bypass the iOS/iPadOS TARGET_OS_IPHONE gate in sys___mount():
-    #   if (vp->v_mount->mnt_flag & MNT_ROOTFS) { flags |= MNT_UPDATE; if (!(flags & MNT_RDONLY)) return EPERM; }
-    # Pattern: orr wD, wN, #0x10000 ; tbnz wN, #0, <ok> ; mov wX, #1 (EPERM)
+    # Always bypass the early sys___mount() MNT_ROOTFS rw EPERM gate so mount-phase-2 reaches
+    # _mount_common (in single-volume mode to upgrade / rw; in split-volume mode so firmlink_cave's
+    # tramp_mount_common_hook can cleanly no-op `mount -uw /` while keeping `/` read-only).
     k_exec = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
     sys_hits = []
     for o in range(k_exec.fileoff, k_exec.fileoff + k_exec.filesize - 12, 4):
@@ -4776,6 +4777,61 @@ def patch_trackpad_personality(fk: FilesetKernel) -> None:
         raise LookupError("Could not locate any parser-type=1001 trackpad personalities in PRELINK_INFO")
 
 
+def patch_magic_keyboard_builtin(fk: FilesetKernel) -> None:
+    """Mark iPad Magic Keyboard DM and Trackpad personalities as Built-In for macOS.
+
+    In iPadOS `AppleTopCaseDriverV2` `PRELINK_INFO`:
+      - `iPad Magic Keyboard - DM - TopCase - *` sets `Built-In = false`, causing
+        CoreBrightness `KeyboardBrightnessClient.isKeyboardBuiltIn()` to return `false`
+        so System Settings and Control Center omit/ignore the Keyboard Brightness slider.
+      - `iPad Magic Keyboard - TP - TopCase - *` sets `MT Built-In = false`, causing
+        System Settings -> Accessibility -> Three-Finger Drag (`com.apple.AppleMultitouchTrackpad`)
+        not to bind to the Magic Keyboard trackpad.
+    Replacing `<false/>` (8 bytes) with `<true/> ` (8 bytes) preserves PRELINK_INFO size.
+    """
+    import re as _re
+
+    dm_pat = _re.compile(rb"(<key>Built-In</key>\s*)<false/>")
+    tp_pat = _re.compile(rb"(<key>MT Built-In</key>\s*)<false/>")
+    patched_dm = 0
+    patched_tp = 0
+    for m in _re.finditer(rb"<key>(iPad Magic Keyboard - (?:DM|TP) - TopCase - \d+)</key>", fk.buf):
+        name = m.group(1).decode("ascii", "replace")
+        start = m.start()
+        window = fk.buf[start : start + 18000]
+        nxt = _re.search(rb"\n\t\t\t\t<key>", window[len(m.group(0)) :])
+        if nxt:
+            window = window[: len(m.group(0)) + nxt.start()]
+        if " - DM - " in name:
+            hit = dm_pat.search(window)
+            if hit:
+                val_off = start + hit.start() + len(hit.group(1))
+                fk.patch_bytes(
+                    f"iokit.magic_kb_builtin_dm_{patched_dm}",
+                    fk.off_to_va(val_off),
+                    b"<true/> ",
+                    expected=b"<false/>",
+                    note=f"{name}: Built-In false -> true (CoreBrightness Keyboard Backlight UI)",
+                )
+                patched_dm += 1
+        else:
+            hit = tp_pat.search(window)
+            if hit:
+                val_off = start + hit.start() + len(hit.group(1))
+                fk.patch_bytes(
+                    f"iokit.magic_kb_builtin_tp_{patched_tp}",
+                    fk.off_to_va(val_off),
+                    b"<true/> ",
+                    expected=b"<false/>",
+                    note=f"{name}: MT Built-In false -> true (Trackpad & 3-finger drag prefs)",
+                )
+                patched_tp += 1
+    if patched_dm == 0 or patched_tp == 0:
+        raise LookupError(
+            f"Expected iPad Magic Keyboard DM/TP personalities in PRELINK_INFO, got dm={patched_dm} tp={patched_tp}"
+        )
+
+
 def patch_mouse_personality(fk: FilesetKernel) -> None:
     """Switch iPad Magic Mouse personalities from parser-type 2001 to macOS 2000.
 
@@ -5842,6 +5898,554 @@ def patch_bsd_disable_jit_fatal_exceptions(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find cbz after fatal-exceptions check @ {xva:#x}")
 
 
+def patch_vfs_firmlinks(fk: FilesetKernel, cave_dir: Path) -> None:
+    """Install in-kernel VFS firmlinks + MNT_EXT_ROOT_DATA_VOL + MNTK_SWAP_MOUNT for split-volume boot.
+
+    Dynamically locates all 6 hook sites in 24C69 com.apple.kernel + com.apple.filesystems.apfs
+    via symmap + strict expected-instruction verification, compiles `kernel_caves/firmlink_cave.c`,
+    and patches:
+      1. `___mac_mount` -> `bl _mount_common` (sets MNT_EXT_ROOT_DATA_VOL on /System/Volumes/Data,
+         MNTK_SWAP_MOUNT on /System/Volumes/VM, and stitches all 18 /usr/share/firmlinks pairs)
+      2. `_apfs_vnop_lookup` (forward src->dst & dotdot dst->src firmlink traversal)
+      3. `_cache_lookup_path` dotdot + cache-hit bails to slow-path VNOP_LOOKUP on firmlink vnodes
+      4. `_build_path_with_parent` start + step climbs (dst->src unless BUILDPATH_NO_FIRMLINK 0x10)
+    """
+    import json
+    import os
+    from patcher.config import get_scratch_dir
+
+    sym_p = Path(os.environ.get("MACOSONIPAD_SYMMAP") or (get_scratch_dir() / "symmap_24C69_ipad8b.json"))
+    if not sym_p.is_file():
+        from patcher.symmap import build_symbol_map
+        if not fk.source_path:
+            raise FileNotFoundError(f"patch_vfs_firmlinks requires symmap at {sym_p}")
+        sm = build_symbol_map(fk.source_path, verbose=True)
+        sym_p.parent.mkdir(parents=True, exist_ok=True)
+        sym_p.write_text(json.dumps(sm))
+    else:
+        sm = json.loads(sym_p.read_text())
+    syms = sm.get("symbols", sm)
+
+    req = [
+        "_vnode_lookup", "_vnode_ref", "_vnode_getwithref", "_vnode_put",
+        "_vnode_mountedhere", "_vnode_mount", "_strcmp", "_printf", "_mount_common",
+        "_apfs_vnop_lookup", "_cache_lookup_path", "_build_path_with_parent",
+        "___mac_mount", "_vfs_setflags",
+    ]
+    missing = [k for k in req if k not in syms]
+    if missing:
+        raise LookupError(f"patch_vfs_firmlinks missing symbols in symmap: {missing}")
+
+    # Dynamically locate _vfs_setmntsystem (`orr w8, w8, #0x40`), _vfs_setmntsystemdata
+    # (`orr w8, w8, #0x8000000`), & _vfs_setmntswap (`mov w9, #0x140`) right after _vfs_setflags.
+    vfs_setflags_va = syms["_vfs_setflags"]
+    setmnt_sys_va = None
+    setmnt_data_va = None
+    setmnt_swap_va = None
+    for off in range(0x600, 0xA00, 4):
+        va = vfs_setflags_va + off
+        if fk.read_u32(va) != 0xD503237F:  # pacibsp
+            continue
+        for k in range(4, 0x60, 4):
+            w = fk.read_u32(va + k)
+            if w == 0x321A0108 and setmnt_sys_va is None:  # orr w8, w8, #0x40
+                setmnt_sys_va = va
+            elif w == 0x32050108 and setmnt_data_va is None:  # orr w8, w8, #0x8000000
+                setmnt_data_va = va
+            elif w == 0x52802809 and setmnt_swap_va is None:  # mov w9, #0x140
+                setmnt_swap_va = va
+    if setmnt_sys_va is None or setmnt_data_va is None or setmnt_swap_va is None:
+        raise LookupError(
+            f"Could not locate _vfs_setmntsystem ({setmnt_sys_va}) / _vfs_setmntsystemdata ({setmnt_data_va}) / _vfs_setmntswap ({setmnt_swap_va})"
+        )
+
+    # 1. Locate `bl _mount_common` inside `___mac_mount`
+    mac_mount_va = syms["___mac_mount"]
+    mount_common_va = syms["_mount_common"]
+    mount_common_bl_va = None
+    for off in range(0, 0x500, 4):
+        va = mac_mount_va + off
+        w = fk.read_u32(va)
+        if (w & 0xFC000000) == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if va + imm * 4 == mount_common_va:
+                mount_common_bl_va = va
+                break
+    if mount_common_bl_va is None:
+        raise LookupError("Could not locate `bl _mount_common` inside `___mac_mount`")
+
+    # 2. Verify `_apfs_vnop_lookup` prologue: `bti c; pacibsp; sub sp, sp, #0x130`
+    apfs_lookup_va = syms["_apfs_vnop_lookup"]
+    if (
+        fk.read_u32(apfs_lookup_va) != 0xD503245F
+        or fk.read_u32(apfs_lookup_va + 4) != 0xD503237F
+        or fk.read_u32(apfs_lookup_va + 8) != 0xD104C3FF
+    ):
+        raise LookupError(f"Unexpected _apfs_vnop_lookup prologue at {apfs_lookup_va:#x}")
+
+    # 3. Locate `_cache_lookup_path` dotdot (`ldr w9, [x19, #0x54]; tbnz w9, #0x14, slow`)
+    #    and cache-hit (`ldrb w8, [x28, #0x56]; tbnz w8, #4, slow`)
+    clp_va = syms["_cache_lookup_path"]
+    cache_dotdot_va = None
+    cache_hit_va = None
+    cache_slow_va = None
+    for off in range(0, 0x900, 4):
+        va = clp_va + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        # ldr w9, [x19, #0x54] (0xb9405669) followed by tbnz w9, #0x14, slow
+        if w0 == 0xB9405669 and (w1 & 0xFFF8001F) == 0x37A00009 and cache_dotdot_va is None:
+            imm14 = (w1 >> 5) & 0x3FFF
+            if imm14 & 0x2000:
+                imm14 -= 0x4000
+            cache_dotdot_va = va
+            cache_slow_va = va + 4 + imm14 * 4
+        # ldrb w8, [x28, #0x56] (0x39415b88) followed by tbnz w8, #4, slow
+        if w0 == 0x39415B88 and (w1 & 0xFFF8001F) == 0x37200008 and cache_hit_va is None:
+            imm14 = (w1 >> 5) & 0x3FFF
+            if imm14 & 0x2000:
+                imm14 -= 0x4000
+            tgt = va + 4 + imm14 * 4
+            if cache_slow_va is None:
+                cache_slow_va = tgt
+            elif tgt != cache_slow_va:
+                raise LookupError(f"cache_lookup_path slow target mismatch: {tgt:#x} vs {cache_slow_va:#x}")
+            cache_hit_va = va
+    if cache_dotdot_va is None or cache_hit_va is None or cache_slow_va is None:
+        raise LookupError(
+            f"Could not locate _cache_lookup_path hooks (dotdot={cache_dotdot_va}, hit={cache_hit_va})"
+        )
+
+    # 4. Locate `_build_path_with_parent` start (`mov x28, x25; ldrb w8, [x28, #0x54]`)
+    #    and step (`mov x28, x16; tbz w19, #1, ...`)
+    bp_va = syms["_build_path_with_parent"]
+    bp_start_va = None
+    bp_step_va = None
+    for off in range(0, 0x600, 4):
+        va = bp_va + off
+        w0 = fk.read_u32(va)
+        w1 = fk.read_u32(va + 4)
+        if w0 == 0xAA1903FC and w1 == 0x39415388 and bp_start_va is None:  # mov x28, x25; ldrb w8, [x28, #0x54]
+            bp_start_va = va
+        if w0 == 0xAA1003FC and (w1 & 0xFFF8001F) == 0x36080013 and bp_step_va is None:  # mov x28, x16; tbz w19, #1
+            bp_step_va = va
+    if bp_start_va is None or bp_step_va is None:
+        raise LookupError(
+            f"Could not locate _build_path_with_parent hooks (start={bp_start_va}, step={bp_step_va})"
+        )
+
+    # 5. Locate `AppleAPFSVolume` in-memory Role & VolGroupUUID publishing hooks in apfs.kext:
+    #    - `add x0, x8, #0x3f0` (0x910fc100) immediately before `"VolGroupUUID"` property publish
+    #    - `ldrh w8, [x8, #0x3c4]; str w8, [x19, #0xe0]` (0x79478908, 0xb900e268) in same function
+    import re
+
+    def _parse_slice(env_name: str) -> int:
+        val = os.environ.get(env_name, "").strip()
+        m = re.search(r"s(\d+)$", val)
+        return int(m.group(1)) if m else 0
+
+    sys_slice = _parse_slice("SYSTEM_SPEC")
+    data_slice = _parse_slice("DATA_SPEC")
+    preboot_slice = _parse_slice("PREBOOT_SPEC")
+    vm_slice = _parse_slice("VM_SPEC")
+
+    apfs_id = "com.apple.filesystems.apfs"
+    vg_str_va = fk.find_cstring(b"VolGroupUUID\x00", apfs_id)
+    vg_xrefs = fk.find_adrp_add_xrefs(vg_str_va, apfs_id)
+    vg_addr_va = None
+    role_load_va = None
+    for xva in vg_xrefs:
+        for d in range(8, 0x30, 4):
+            cand = xva - d
+            if fk.read_u32(cand) == 0x910FC100:  # add x0, x8, #0x3f0
+                vg_addr_va = cand
+                break
+        if vg_addr_va is not None:
+            for d in range(4, 0x700, 4):
+                cand = vg_addr_va - d
+                if fk.read_u32(cand) == 0x79478908 and fk.read_u32(cand + 4) == 0xB900E268:
+                    role_load_va = cand
+                    break
+            break
+    if vg_addr_va is None or role_load_va is None:
+        raise LookupError(
+            f"Could not locate AppleAPFSVolume Role/VolGroupUUID hooks (role={role_load_va}, vg={vg_addr_va})"
+        )
+
+    # 6. Locate `apfs_vfsop_getattr` VOL_CAP_FMT_VOL_GROUPS (0x01000000) check:
+    #    `add x0, x23, #0x3f0` followed by `cmp w8, #0x40; ccmp w8, #1, #4, ne; mov w8, #0x1000000; csel w8, w8, wzr, eq`
+    apfs_te = fk.entries[apfs_id].segments["__TEXT_EXEC"]
+    vol_caps_va = None
+    for off in range(apfs_te.fileoff, apfs_te.fileoff + apfs_te.filesize - 0x30, 4):
+        if struct.unpack_from("<I", fk.buf, off)[0] == 0x910FC2E0:  # add x0, x23, #0x3f0
+            w5, w6, w7, w8 = struct.unpack_from("<IIII", fk.buf, off + 0x18)
+            if w5 == 0x7101011F and w6 == 0x7A411904 and w7 == 0x52A02008 and w8 == 0x1A9F0108:
+                vol_caps_va = apfs_te.vmaddr + (off - apfs_te.fileoff)
+                break
+    if vol_caps_va is None:
+        raise LookupError("Could not locate apfs_vfsop_getattr VOL_CAP_FMT_VOL_GROUPS check")
+
+    # Allocate exec + data caves in com.apple.kernel and compile firmlink_cave.c
+    fl_src = cave_dir / "firmlink_cave.c"
+    code_budget = 0x8C0
+    data_budget = 0x200
+    code_va = fk.allocate_exec_cave(code_budget, align=16, near_va=bp_va)
+    data_va = fk.allocate_data_cave(data_budget, align=16)
+
+    fl_code, fl_syms, fl_bss = compile_cave(
+        fl_src,
+        code_va=code_va,
+        data_va=data_va,
+        externals={
+            "k_vnode_lookup": syms["_vnode_lookup"],
+            "k_vnode_ref": syms["_vnode_ref"],
+            "k_vnode_getwithref": syms["_vnode_getwithref"],
+            "k_vnode_put": syms["_vnode_put"],
+            "k_vnode_mountedhere": syms["_vnode_mountedhere"],
+            "k_vnode_mount": syms["_vnode_mount"],
+            "k_vfs_setmntsystem": setmnt_sys_va,
+            "k_vfs_setmntsystemdata": setmnt_data_va,
+            "k_vfs_setmntswap": setmnt_swap_va,
+            "k_strcmp": syms["_strcmp"],
+            "k_printf": syms["_printf"],
+            "k_mount_common": mount_common_va,
+            "k_apfs_vnop_lookup_body": apfs_lookup_va + 0xC,
+            "k_cache_lookup_slow": cache_slow_va,
+            "k_cache_dotdot_ret": cache_dotdot_va + 4,
+            "k_cache_hit_ret": cache_hit_va + 4,
+            "k_buildpath_start_ret": bp_start_va + 4,
+            "k_buildpath_step_ret": bp_step_va + 4,
+            "k_apfs_vol_role_ret": role_load_va + 4,
+            "k_apfs_vol_group_ret": vg_addr_va + 4,
+            "k_apfs_vol_caps_orig": vol_caps_va + 4,
+            "k_apfs_vol_caps_done": vol_caps_va + 0x28,
+        },
+        defines={
+            "FL_SYS_SLICE": sys_slice,
+            "FL_DATA_SLICE": data_slice,
+            "FL_PREBOOT_SLICE": preboot_slice,
+            "FL_VM_SLICE": vm_slice,
+        },
+    )
+    if len(fl_code) > code_budget or fl_bss > data_budget:
+        raise RuntimeError(f"firmlink_cave exceeded budget: code={len(fl_code):#x}, bss={fl_bss:#x}")
+
+    fk.patch_bytes(
+        "vfs.firmlink_cave_code",
+        code_va,
+        fl_code,
+        expected=b"\x00" * len(fl_code),
+        note=f"Compiled {fl_src.name} ({len(fl_code)} B code, {fl_bss} B bss @ {data_va:#x})",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_mount_common_hook",
+        mount_common_bl_va,
+        fk.encode_b(mount_common_bl_va, fl_syms["tramp_mount_common_hook"], link=True),
+        expected_insn=fk.encode_b(mount_common_bl_va, mount_common_va, link=True),
+        note="___mac_mount: hook _mount_common to set MNT_EXT_ROOT_DATA_VOL / MNTK_SWAP_MOUNT & stitch 18 firmlinks",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_apfs_lookup_hook",
+        apfs_lookup_va + 4,
+        fk.encode_b(apfs_lookup_va + 4, fl_syms["fl_apfs_vnop_lookup_c"], link=False),
+        expected_insn=0xD503237F,
+        note="_apfs_vnop_lookup: wrap forward & dotdot firmlink hops",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_cache_dotdot_hook",
+        cache_dotdot_va,
+        fk.encode_b(cache_dotdot_va, fl_syms["tramp_cache_dotdot"], link=False),
+        expected_insn=0xB9405669,
+        note="_cache_lookup_path: hand off ISDOTDOT on firmlink targets to _apfs_vnop_lookup",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_cache_hit_hook",
+        cache_hit_va,
+        fk.encode_b(cache_hit_va, fl_syms["tramp_cache_hit"], link=False),
+        expected_insn=0x39415B88,
+        note="_cache_lookup_path: hand off firmlink source hits to _apfs_vnop_lookup",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_buildpath_start_hook",
+        bp_start_va,
+        fk.encode_b(bp_start_va, fl_syms["tramp_buildpath_start"], link=False),
+        expected_insn=0xAA1903FC,
+        note="_build_path_with_parent: map firmlink dst_vp -> src_vp at path climb start",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_buildpath_step_hook",
+        bp_step_va,
+        fk.encode_b(bp_step_va, fl_syms["tramp_buildpath_step"], link=False),
+        expected_insn=0xAA1003FC,
+        note="_build_path_with_parent: map firmlink dst_vp -> src_vp on parent climb step",
+    )
+    fk.patch_u32(
+        "apfs.split_vol_caps_group",
+        vol_caps_va,
+        fk.encode_b(vol_caps_va, fl_syms["tramp_apfs_vol_caps"], link=False),
+        expected_insn=0x910FC2E0,
+        note="apfs_vfsop_getattr: expose VOL_CAP_FMT_VOL_GROUPS on / and /System/Volumes/Data",
+    )
+    if sys_slice > 0 and data_slice > 0:
+        fk.patch_u32(
+            "apfs.split_vol_role_synth",
+            role_load_va,
+            fk.encode_b(role_load_va, fl_syms["tramp_apfs_vol_role"], link=False),
+            expected_insn=0x79478908,
+            note=f"AppleAPFSVolume: synthesize in-memory Roles for s{sys_slice}/s{data_slice}/s{preboot_slice}/s{vm_slice}",
+        )
+        fk.patch_u32(
+            "apfs.split_vol_group_synth",
+            vg_addr_va,
+            fk.encode_b(vg_addr_va, fl_syms["tramp_apfs_vol_group"], link=False),
+            expected_insn=0x910FC100,
+            note=f"AppleAPFSVolume: synthesize in-memory VolGroupUUID linking s{sys_slice} (System) + s{data_slice} (Data)",
+        )
+
+    # 7. Compile and hook unified Volume Group inode/fsid namespace (`firmlink_vget_cave.c`):
+    #    - `apfs_vfsop_vget+4` (`b apfs_vget_body`, reached by BOTH `_VFS_VGET` and inlined
+    #      `vget_with_fsid`/`fsgetpath`/`openbyid_np`) routes `0x0fffffff_xxxxxxxx` to `/`
+    #      (stripping prefix), keeps `ino==2` on caller's mount, and routes others to Data.
+    #    - `_vnode_getattr` exit (`ldr w8, [x19, #0x10]; and w8, w8, #0xffbfffff; str w8, [x19, #0x10]`)
+    #      applies macOS's exact `0x0fffffff00000000` prefix on `/` inodes (>2) and unifies
+    #      `va_fsid`/`va_fsid64` to Data's fsid (automatically covers `stat`, `getattrlist`,
+    #      and `getattrlistbulk`).
+    apfs_vget_va = None
+    apfs_entry = fk.entries["com.apple.filesystems.apfs"]
+    for seg_name, seg in apfs_entry.segments.items():
+        for sec in seg.sections:
+            if "const" in sec.sectname.lower():
+                sec_data = fk.buf[sec.offset : sec.offset + sec.size]
+                for off in range(0, len(sec_data) - 8, 8):
+                    val = struct.unpack_from("<Q", sec_data, off)[0]
+                    if ((val >> 32) & 0xFFFF) == 0xA0A9:
+                        apfs_vget_va = fk.base_va + (val & 0xFFFFFFFF)
+                        break
+            if apfs_vget_va is not None:
+                break
+        if apfs_vget_va is not None:
+            break
+    if apfs_vget_va is None:
+        raise LookupError("Could not locate apfs_vfsop_vget via PAC diversity 0xa0a9 in apfs __DATA_CONST")
+    if fk.read_u32(apfs_vget_va) != 0xD503245F:
+        raise LookupError(f"Expected `bti c` at apfs_vfsop_vget ({apfs_vget_va:#x})")
+    apfs_vget_br_va = apfs_vget_va + 4
+    apfs_vget_br_insn = fk.read_u32(apfs_vget_br_va)
+    if (apfs_vget_br_insn >> 26) != 0x05:
+        raise LookupError(f"Expected unconditional `b` at apfs_vfsop_vget+4 ({apfs_vget_br_va:#x}), got {apfs_vget_br_insn:#x}")
+    imm26 = apfs_vget_br_insn & 0x03FFFFFF
+    if imm26 & 0x02000000:
+        imm26 -= 0x04000000
+    apfs_vget_body_va = apfs_vget_br_va + (imm26 << 2)
+
+    vg_fn_va = syms["_vnode_getattr"]
+    vg_exit_va = None
+    for off in range(0x200, 0x700, 4):
+        va = vg_fn_va + off
+        if (
+            fk.read_u32(va) == 0xB9401268
+            and fk.read_u32(va + 4) == 0x12097908
+            and fk.read_u32(va + 8) == 0xB9001268
+        ):
+            vg_exit_va = va
+            break
+    if vg_exit_va is None:
+        raise LookupError(f"Could not locate _vnode_getattr exit block near {vg_fn_va:#x}")
+
+    # Locate apfs_vnop_readdir `.` / `..` uiomove site (`add x0, sp, #0xa8`) and
+    # apfs_readdir_cb d_ino convergence site (`ldr x22, [x19, #0x40]; sub x21, x9, #1`).
+    rd_str_va = fk.find_cstring(b"apfs_vnop_readdir", kext_id="com.apple.filesystems.apfs")
+    rd_xrefs = fk.find_adrp_add_xrefs(rd_str_va, "com.apple.filesystems.apfs")
+    if not rd_xrefs:
+        raise LookupError("Could not locate apfs_vnop_readdir xref in apfs.kext")
+    rd_xref = rd_xrefs[0]
+    rd_dot_va = None
+    for va in range(rd_xref - 0x300, rd_xref, 4):
+        if (
+            fk.read_u32(va) == 0x9102A3E0      # add x0, sp, #0xa8
+            and fk.read_u32(va + 4) == 0xAA1A03E1  # mov x1, x26
+            and fk.read_u32(va + 8) == 0xAA1403E2  # mov x2, x20
+        ):
+            rd_dot_va = va
+            break
+    if rd_dot_va is None:
+        raise LookupError(f"Could not locate apfs_vnop_readdir dot uiomove site before {rd_xref:#x}")
+
+    rd_cb_va = None
+    for va in range(rd_xref, rd_xref + 0x400, 4):
+        if (
+            fk.read_u32(va) == 0xF9402276      # ldr x22, [x19, #0x40]
+            and fk.read_u32(va + 4) == 0xD1000535  # sub x21, x9, #1
+            and fk.read_u32(va + 8) == 0x79407A6A  # ldrh w10, [x19, #0x3c]
+        ):
+            rd_cb_va = va
+            break
+    if rd_cb_va is None:
+        raise LookupError(f"Could not locate apfs_readdir_cb d_ino site after {rd_xref:#x}")
+
+    # Locate `_vfs_attr_pack`'s `cbz x26, +0x4c; mov x0, x20; mov x1, x26; mov x2, x21; bl sanitize`
+    # site in com.apple.kernel (called by apfs_vnop_getattrlistbulk's fast path).
+    kern_entry = fk.entries["com.apple.kernel"]
+    ap_bl_va = None
+    for seg_name, seg in kern_entry.segments.items():
+        if seg_name == "__TEXT_EXEC":
+            for sec in seg.sections:
+                sdata = fk.buf[sec.offset : sec.offset + sec.size]
+                for off in range(4, len(sdata) - 20, 4):
+                    if (
+                        struct.unpack_from("<I", sdata, off)[0] == 0xAA1403E0      # mov x0, x20
+                        and struct.unpack_from("<I", sdata, off + 4)[0] == 0xAA1A03E1  # mov x1, x26
+                        and struct.unpack_from("<I", sdata, off + 8)[0] == 0xAA1503E2  # mov x2, x21
+                        and (struct.unpack_from("<I", sdata, off + 12)[0] >> 26) == 0x25  # bl
+                        and struct.unpack_from("<I", sdata, off - 4)[0] == 0xB400027A  # cbz x26, +0x4c
+                    ):
+                        ap_bl_va = sec.addr + off + 12
+                        break
+                if ap_bl_va is not None:
+                    break
+        if ap_bl_va is not None:
+            break
+    if ap_bl_va is None:
+        raise LookupError("Could not locate _vfs_attr_pack sanitize `bl` site")
+    ap_bl_insn = fk.read_u32(ap_bl_va)
+    ap_imm26 = ap_bl_insn & 0x03FFFFFF
+    if ap_imm26 & 0x02000000:
+        ap_imm26 -= 0x04000000
+    vfs_attr_sanitize_va = ap_bl_va + (ap_imm26 << 2)
+
+    vget_src = cave_dir / "firmlink_vget_cave.c"
+    vget_budget = 0x380
+    vget_code_va = fk.allocate_exec_cave(vget_budget, align=16, near_va=vg_fn_va)
+    vget_code, vget_syms, vget_bss = compile_cave(
+        vget_src,
+        code_va=vget_code_va,
+        data_va=data_va,
+        externals={
+            "k_vnode_mount": syms["_vnode_mount"],
+            "k_fl_root_mp_ptr": fl_syms["g_fl_root_mp"],
+            "k_apfs_vget_body": apfs_vget_body_va,
+            "k_vnode_getattr_ret": vg_exit_va + 4,
+            "k_apfs_readdir_cb_ret": rd_cb_va + 4,
+            "k_apfs_readdir_dot_ret": rd_dot_va + 4,
+            "k_vfs_attr_sanitize": vfs_attr_sanitize_va,
+        },
+    )
+    if len(vget_code) > vget_budget or vget_bss != 0:
+        raise RuntimeError(f"firmlink_vget_cave exceeded budget: code={len(vget_code):#x}, bss={vget_bss:#x}")
+
+    fk.patch_bytes(
+        "vfs.firmlink_vget_cave_code",
+        vget_code_va,
+        vget_code,
+        expected=b"\x00" * len(vget_code),
+        note=f"Compiled {vget_src.name} ({len(vget_code)} B code)",
+    )
+    fk.patch_u32(
+        "apfs.firmlink_vfsop_vget_hook",
+        apfs_vget_br_va,
+        fk.encode_b(apfs_vget_br_va, vget_syms["tramp_apfs_vget"], link=False),
+        expected_insn=apfs_vget_br_insn,
+        note="apfs_vfsop_vget: route Volume Group ino==2 & 0x0fffffff_xxxxxxxx inodes to /, others to Data",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_vnode_getattr_hook",
+        vg_exit_va,
+        fk.encode_b(vg_exit_va, vget_syms["tramp_vnode_getattr"], link=False),
+        expected_insn=0xB9401268,
+        note="_vnode_getattr: set 0x0fffffff00000000 prefix on System inodes (>2) and unify fsid to Data",
+    )
+    fk.patch_u32(
+        "apfs.firmlink_readdir_cb_hook",
+        rd_cb_va,
+        fk.encode_b(rd_cb_va, vget_syms["tramp_apfs_readdir_cb"], link=False),
+        expected_insn=0xF9402276,
+        note="apfs_readdir_cb: set 0x0fffffff00000000 prefix on System d_ino (>2) for getdirentries64/readdir",
+    )
+    fk.patch_u32(
+        "apfs.firmlink_readdir_dot_hook",
+        rd_dot_va,
+        fk.encode_b(rd_dot_va, vget_syms["tramp_apfs_readdir_dot"], link=False),
+        expected_insn=0x9102A3E0,
+        note="apfs_vnop_readdir: set 0x0fffffff00000000 prefix on System `.` and `..` 64-bit d_ino (>2)",
+    )
+    fk.patch_u32(
+        "vfs.firmlink_vfs_attr_pack_hook",
+        ap_bl_va,
+        fk.encode_b(ap_bl_va, vget_syms["tramp_vfs_attr_pack_fixup"], link=True),
+        expected_insn=ap_bl_insn,
+        note="_vfs_attr_pack: apply 0x0fffffff00000000 prefix & Data fsid for apfs_vnop_getattrlistbulk fast path",
+    )
+
+
+def patch_bsd_use_kernelmanagerd(fk: FilesetKernel) -> None:
+    """Expose hw.use_kernelmanagerd = 1 so IOKit KextManager queries kernelmanagerd.
+
+    iPadOS XNU leaves the static `use_kernelmanagerd` sysctl variable 0 in .bss,
+    causing `KextManagerCreateURLForBundleIdentifier("com.apple.iokit.IOStorageFamily")`
+    to fall back to legacy kextd and return NULL (leaving Macintosh HD / internal
+    APFS volume icons blank in Finder). Point the sysctl handler's `adrp/add x1`
+    at the existing constant `uint32_t(1)` in the same `__DATA_CONST` sysctl_oid.
+    """
+    name_va = fk.find_cstring(b"use_kernelmanagerd", kext_id="com.apple.kernel")
+    rel = name_va - fk.base_va
+    kern = fk.entries["com.apple.kernel"]
+    oid_name_slot = None
+    for seg_name, seg in kern.segments.items():
+        if "DATA" in seg_name or "CONST" in seg_name:
+            for sec in seg.sections:
+                sec_data = fk.buf[sec.offset : sec.offset + sec.size]
+                for off in range(0, len(sec_data) - 8, 8):
+                    val = struct.unpack_from("<Q", sec_data, off)[0]
+                    if (val & 0xFFFFFFFF) == rel:
+                        oid_name_slot = sec.addr + off
+                        break
+            if oid_name_slot is not None:
+                break
+        if oid_name_slot is not None:
+            break
+    if oid_name_slot is None:
+        raise LookupError("Could not locate hw.use_kernelmanagerd sysctl_oid in com.apple.kernel")
+
+    handler_raw = fk.read_u64(oid_name_slot + 8)
+    handler_va = fk.base_va + (handler_raw & 0xFFFFFFFF)
+    const_one_va = oid_name_slot - 0x30
+    if fk.read_u32(const_one_va) != 1:
+        raise LookupError(f"Expected uint32_t(1) at {const_one_va:#x}, got {fk.read_u32(const_one_va):#x}")
+
+    adrp_va = handler_va + 8
+    add_va = handler_va + 12
+    orig_adrp = fk.read_u32(adrp_va)
+    orig_add = fk.read_u32(add_va)
+    if (orig_adrp & 0x9F00001F) != 0x90000001 or (orig_add & 0xFFC003FF) != 0x91000021:
+        raise LookupError(
+            f"Unexpected hw.use_kernelmanagerd handler at {handler_va:#x}: "
+            f"{orig_adrp:#x} {orig_add:#x}"
+        )
+
+    page_delta = ((const_one_va & ~0xFFF) - (adrp_va & ~0xFFF)) >> 12
+    immlo = page_delta & 0x3
+    immhi = (page_delta >> 2) & 0x7FFFF
+    new_adrp = 0x90000001 | (immlo << 29) | (immhi << 5)
+    new_add = 0x91000021 | ((const_one_va & 0xFFF) << 10)
+
+    fk.patch_u32(
+        "bsd.hw_use_kernelmanagerd_adrp",
+        adrp_va,
+        new_adrp,
+        expected_insn=orig_adrp,
+        note=f"hw.use_kernelmanagerd: point SYSCTL_OUT buffer to const 1 ({const_one_va:#x})",
+    )
+    fk.patch_u32(
+        "bsd.hw_use_kernelmanagerd_add",
+        add_va,
+        new_add,
+        expected_insn=orig_add,
+        note=f"hw.use_kernelmanagerd: lo12 for const 1 ({const_one_va:#x})",
+    )
+
+
 def apply_all_kernel_patches(
     in_kc: str | Path,
     out_kc: str | Path,
@@ -5873,9 +6477,10 @@ def apply_all_kernel_patches(
     patch_amfi_ce_linear_scan(fk)
     patch_apfs_ssv_livefs(fk)
     patch_apfs_unencrypted_data(fk)
-    patch_apfs_mount_upgrade_rw(fk)
+    if single_volume:
+        patch_apfs_mount_upgrade_rw(fk)
     patch_bsd_rootvp_unsealed(fk)
-    patch_bsd_allow_root_rw_remount(fk)
+    patch_bsd_allow_root_rw_remount(fk, allow_root_rw=single_volume)
     patch_bsd_allow_chroot(fk, sc_map)
     patch_cs_preserve_cms_blob(fk)
     patch_bsd_arm64e_preview_abi(fk)
@@ -5890,6 +6495,7 @@ def apply_all_kernel_patches(
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":
         patch_stylus_hid_plugin(fk)
     patch_trackpad_personality(fk)
+    patch_magic_keyboard_builtin(fk)
     patch_mouse_personality(fk)
     patch_display_iomfbuuid(fk)
     patch_avd_remove_ios_entitlement(fk)
@@ -5913,9 +6519,12 @@ def apply_all_kernel_patches(
     patch_sandbox_missing_builtin(fk)
     patch_sandbox_disable_ios_platform(fk)
     patch_vm_global_extended_va(fk)
+    patch_bsd_use_kernelmanagerd(fk)
     patch_vm_enable_swap(fk)
     patch_nosys_no_sigsys(fk, sc_map)
     patch_audit_and_csrctl_cave(fk, tbl_va, sc_map, Path(cave_src), single_volume=single_volume)
+    if not single_volume:
+        patch_vfs_firmlinks(fk, Path(cave_src).parent)
     if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
         patch_s2idle_sleep(fk)
     patch_nvram_block_mac_vars(fk)
@@ -5946,7 +6555,7 @@ def apply_all_kernel_patches(
             os.environ.get("MACOSONIPAD_SYMMAP")
             or (get_scratch_dir() / "symmap_24C69_ipad8b.json")
         )
-        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p if sym_p.is_file() else None, verbose=True)
+        kp_res = port_kexts(fk, kp_names, symmap_path=sym_p, verbose=True)
         kp_ver = verify_kextport(fk, kp_names)
         print(
             f"  kextport: {kp_res['ported']} "

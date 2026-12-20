@@ -11,6 +11,7 @@
 # Usage:
 #   tools/uncache_g9g12.sh <ipad_dsc> <dsc_image_path> <output_macho> [--add-dylib ...]
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [ $# -lt 3 ]; then
     echo "Usage: $0 <ipad_dsc> <dsc_image_path> <output_macho> [retag_macos_macho.py args...]" >&2
@@ -96,7 +97,7 @@ VZ_A2S_CACHE="$A2S_CACHE" \
   "$VENV/bin/python3" "$UNCACHE_DIR/uncache.py" "$IPAD_DSC" "$DSC_IMG" "$WORK/dex.macho" "$WORK/uncached.macho"
 
 mkdir -p "$(dirname "$OUT_MACHO")"
-if [ ${#RETAG_ARGS[@]} -gt 0 ]; then
+if [ -n "${RETAG_ARGS[*]-}" ]; then
     python3 "$REPO/tools/retag_macos_macho.py" "${RETAG_ARGS[@]}" -o "$OUT_MACHO" "$WORK/uncached.macho"
 else
     python3 "$REPO/tools/retag_macos_macho.py" -o "$OUT_MACHO" "$WORK/uncached.macho"

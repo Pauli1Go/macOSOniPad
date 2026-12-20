@@ -792,6 +792,9 @@ def port_kexts(
         if not fk.source_path:
             raise ValueError("symmap_path required when FilesetKernel has no source_path")
         sm_data = build_symbol_map(fk.source_path, kdk_root=kdk_root, verbose=verbose)
+        if symmap_path is not None:
+            symmap_path.parent.mkdir(parents=True, exist_ok=True)
+            symmap_path.write_text(json.dumps(sm_data))
         symbols = dict(sm_data["symbols"])
 
     # Apply KPI aliases

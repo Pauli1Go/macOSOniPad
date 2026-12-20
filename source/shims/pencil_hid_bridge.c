@@ -288,21 +288,17 @@ static void handle_stylus_event(IOHIDEventRef ev, uint64_t fallback_ts) {
 
     /*
      * A12Z iPad Pro has no Pencil hover: after tip lifts, the stylus digitizer
-     * keeps sending rng=1, tch=0 frames for 200 ms. Release tip immediately on
-     * untouch, but keep in_range=1 across consecutive strokes (like a hovering
-     * pen) so Freeform/PencilKit does not flap TabletProximity on every single
-     * lift-up/touch-down; exit proximity only when the digitizer reports range=0.
+     * keeps sending rng=1, tch=0 frames for 200 ms. Release tip and exit range
+     * cleanly on untouch so Freeform/PencilKit commits each stroke immediately
+     * without selecting it with a trailing hover/proximity event.
      */
     if (!tip) {
-        if (g_tip_down) {
+        if (g_tip_down || g_in_range) {
             send_pen_report(true, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks);
+            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks + 100);
             g_tip_down = false;
-            g_barrel_down = false;
-            g_last_send_ns = now_ns;
-        }
-        if (range == 0 && g_in_range) {
-            send_pen_report(false, false, false, g_last_x, g_last_y, 0, 0, 0, now_ticks);
             g_in_range = false;
+            g_barrel_down = false;
             g_last_send_ns = now_ns;
         }
         return;

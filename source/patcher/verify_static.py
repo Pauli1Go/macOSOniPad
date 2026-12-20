@@ -46,11 +46,15 @@ def main() -> int:
         f"-> cave @ {r_ibec.bootargs_cave_off:#x}"
     )
 
-    print(f"\n=== 2. Patching DeviceTree ({ib} j417ap -> macOS) ===")
+    print(f"\n=== 2. Patching DeviceTree ({ib} j417ap -> macOS split-volume) ===")
     dt_changes = patch_devicetree_for_macos(
         dec_ipad / "DeviceTree.j417ap.bin",
         out_dir / "DeviceTree.j417ap.macos.bin",
-        single_volume=True,
+        system_spec="/dev/disk1s13",
+        data_spec="/dev/disk1s14",
+        preboot_spec="/dev/disk1s15",
+        vm_spec="/dev/disk1s16",
+        single_volume=False,
     )
     for c in dt_changes:
         print(" ", c)
@@ -60,10 +64,11 @@ def main() -> int:
     raw_tc, n_cd = merge_trustcaches(tcs, out_path=out_dir / "trustcache.v2.bin")
     print(f"  Merged {len(tcs)} trustcaches -> {n_cd} unique SHA-256 cdhashes ({len(raw_tc)} bytes)")
 
-    print(f"\n=== 4. Patching KernelCache ({ib} ipad8b MH_FILESET) ===")
+    print(f"\n=== 4. Patching KernelCache ({ib} ipad8b MH_FILESET, split-volume) ===")
     fk = apply_all_kernel_patches(
         dec_ipad / "kernelcache.release.ipad8b.decompressed",
         out_dir / "kernelcache.ipad8b.macos.decompressed",
+        single_volume=False,
     )
     for p in fk.patches:
         if len(p.after) <= 8:

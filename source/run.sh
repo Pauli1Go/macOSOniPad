@@ -1,28 +1,29 @@
 #!/usr/bin/env bash
 # run.sh - Durable, repeatable one-click controller & guided wizard for macOS on iPad (A12Z / j417).
 #
-# Subcommands:
-#   ./run.sh [wizard]                       Interactive one-click end-to-end guided setup & boot wizard
-#   ./run.sh setup                          Fresh-Mac bootstrap: Homebrew deps, venv, macvdmtool, RP2350 UF2, IPSWs, staging
-#   ./run.sh flash-rp2350                   Guided Waveshare RP2350-USB-A BOOTSEL flashing (.uf2)
-#   ./run.sh fetch-ticket                   Guided per-device Apple TSS APTicket fetch (no extra IPSW download)
-#   ./run.sh dfu-menu                       Build, pre-auth (scoped sudoers), install & launch one-click iPadDFU.app menu extra
-#   ./run.sh rebuild                        Rebuild & strictly verify ramdisk + macOS bootsets
-#   ./run.sh dfu                            Enter clean VDM DFU on Mac DFU port (NO USB probing!)
-#   ./run.sh ibss <bootset>                 Upload verified 22G100 iBSS via RP2350 or direct USB-C & assert iBoot-11881
-#   ./run.sh boot-from-recovery <bootset>   Upload IMG4s + all coprocessor FWs over Mac USB 2.0 + SBU UART + bootx
-#   ./run.sh uart-exec <cmd> [--timeout N]  Run a shell command on live iPad over SBU UART (isolated base64 + watchdog)
-#   ./run.sh uart-shell                     Interactive SBU UART shell (/dev/cu.debug-console)
-#   ./run.sh wifi-join <SSID> [PASS]        Associate iPad en0 via CoreWLAN over UART, obtain DHCP IP, & install SSH pubkey
-#   ./run.sh ramdisk                        Guided end-to-end ramdisk boot (DFU -> RP2350 -> Mac USB)
-#   ./run.sh install [--existing-dev DEV]   Install macOS 27.3 + keyboard overlay via ipad_ramdiskd & rebuild
-#   ./run.sh macos                          Guided end-to-end native macOS 27.3 boot (DFU -> RP2350 -> Mac USB)
-#   ./run.sh all                            Full end-to-end fresh-Mac pipeline (wizard)
+# Subcommands (invoke via ./start.sh <subcommand> from repo root):
+#   ./start.sh [wizard]                       Interactive one-click end-to-end guided setup & boot wizard
+#   ./start.sh setup                          Fresh-Mac bootstrap: Homebrew deps, venv, macvdmtool, KDK, RP2350 UF2, IPSWs, staging
+#   ./start.sh flash-rp2350                   Guided Waveshare RP2350-USB-A BOOTSEL flashing (.uf2)
+#   ./start.sh fetch-ticket                   Guided per-device Apple TSS APTicket fetch (no extra IPSW download)
+#   ./start.sh dfu-menu                       Build, pre-auth (scoped sudoers), install & launch one-click iPadDFU.app menu extra
+#   ./start.sh rebuild                        Rebuild & strictly verify ramdisk + macOS bootsets
+#   ./start.sh dfu                            Enter clean VDM DFU on Mac DFU port (NO USB probing!)
+#   ./start.sh ibss <bootset>                 Upload verified 22G100 iBSS via RP2350 or direct USB-C & assert iBoot-11881
+#   ./start.sh boot-from-recovery <bootset>   Upload IMG4s + all coprocessor FWs over Mac USB 2.0 + SBU UART + bootx
+#   ./start.sh uart-exec <cmd> [--timeout N]  Run a shell command on live iPad over SBU UART (isolated base64 + watchdog)
+#   ./start.sh uart-shell                     Interactive SBU UART shell (/dev/cu.debug-console)
+#   ./start.sh wifi-join <SSID> [PASS]        Associate iPad en0 via CoreWLAN over UART, obtain DHCP IP, & install SSH pubkey
+#   ./start.sh ramdisk                        Guided end-to-end ramdisk boot (DFU -> RP2350 -> Mac USB)
+#   ./start.sh install [--existing-dev DEV]   Install macOS 27.3 + keyboard overlay via ipad_ramdiskd & rebuild
+#   ./start.sh macos                          Guided end-to-end native macOS 27.3 boot (DFU -> RP2350 -> Mac USB)
+#   ./start.sh all                            Full end-to-end fresh-Mac pipeline (wizard)
 #
 # Non-interactive flags:
 #   --uart-secs N    Capture SBU UART for N seconds after bootx (default: 25 ramdisk, 45 macos)
 #   --sudo-pass PW   Optional sudo password (or export SUDO_PASS / standard interactive sudo)
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
 
@@ -43,13 +44,23 @@ reload_config() {
 EXPECTED_J417_IBSS_SHA256="c5929850344b8bee222894572223837dad95201c47343168a8844f515467a1f2"
 RP2350_UF2="$REPO/out/rp2350/usbliter8.waveshare_rp2350_usb_a.pt264.vdm.uf2"
 
-# Initial load (bootstrap-safe even before .venv exists)
+# Initial load (bootstrap-safe even on a fresh Mac before Xcode CLT / .venv exists)
 if [ -x "$REPO/.venv/bin/python" ]; then
     reload_config
-else
-    PYTHON="$(command -v python3 || echo /usr/bin/python3)"
+elif xcode-select -p >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    PYTHON="$(command -v python3)"
     export PYTHON
     reload_config
+else
+    BOARD="${BOARD:-j417}"
+    MAC_BUILD="${MAC_BUILD:-26C62}"
+    IPAD_BUILD="${IPAD_BUILD:-24C69}"
+    SCRATCH_DIR="${SCRATCH_DIR:-$REPO/scratch}"
+    PERSONAL_DIR="${PERSONAL_DIR:-$SCRATCH_DIR/personal}"
+    APTICKET="${APTICKET:-$PERSONAL_DIR/apticket.im4m}"
+    MACVDMTOOL="$REPO/out/tools/macvdmtool"
+    LOG_DIR="$SCRATCH_DIR/logs"
+    mkdir -p "$LOG_DIR" "$PERSONAL_DIR"
 fi
 
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -196,16 +207,68 @@ check_host_prereqs() {
     if ! xcode-select -p >/dev/null 2>&1; then
         info "Xcode Command Line Tools are required. Launching Apple's installer..."
         xcode-select --install || true
-        die "Finish installing Xcode Command Line Tools, then re-run ./start.sh."
+        die "Finish installing Xcode Command Line Tools (and Xcode.app for iPhoneOS SDK), then re-run ./start.sh."
+    fi
+    if ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+        warn "Full Xcode.app (with iPhoneOS SDK) is required to build ipad_ramdiskd & iPadKeyboard.app."
+        printf 'Install Xcode from the Mac App Store (or select it with: sudo xcode-select -s /Applications/Xcode.app).\n'
+        die "Xcode iPhoneOS SDK not found."
     fi
     if ! command -v brew >/dev/null 2>&1; then
         warn "Homebrew was not found on PATH."
         printf 'Install Homebrew first from https://brew.sh :\n'
         printf '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n\n'
-        if ! ask_yes_no "Continue anyway (assuming ipsw/irecovery/iproxy/libusb/cmake/ninja/lzfse are installed)?" "N"; then
+        if ! ask_yes_no "Continue anyway (assuming ipsw/irecovery/iproxy/libusb/cmake/ninja/lzfse/python@3.12 are installed)?" "N"; then
             exit 1
         fi
     fi
+}
+
+ensure_kdk() {
+    if [ "${MACOSONIPAD_KEXTPORT:-1}" = "0" ]; then
+        return 0
+    fi
+    local kdk_found=""
+    if kdk_found="$(detect_kdk_root)"; then
+        info "KDK ready: $kdk_found"
+        set_config_var "MACOSONIPAD_KDK_ROOT" "$kdk_found"
+        reload_config
+        return 0
+    fi
+
+    local mb="${MAC_BUILD:-26C62}"
+    local kdk_url="${KDK_URL:-https://github.com/dortania/KdkSupportPkg/releases/download/${mb}/Kernel_Debug_Kit_27.3_build_${mb}.dmg}"
+    local kdk_dmg="$SCRATCH_DIR/ipsw/Kernel_Debug_Kit_27.3_build_${mb}.dmg"
+    local kdk_dest="$SCRATCH_DIR/kdk_${mb}/KDK.pkg"
+    local kdk_root="$kdk_dest/Payload/System/Library"
+
+    mkdir -p "$SCRATCH_DIR/ipsw" "$SCRATCH_DIR/kdk_${mb}"
+    if [ ! -s "$kdk_dmg" ]; then
+        info "Downloading macOS ${mb} Kernel Debug Kit (KDK) -> $kdk_dmg..."
+        curl -fL -C - --progress-bar "$kdk_url" -o "$kdk_dmg"
+    fi
+
+    info "Extracting KDK payload -> $kdk_dest (no sudo required)..."
+    local kdk_mnt="/tmp/macosonipad_kdk_mnt_$$"
+    mkdir -p "$kdk_mnt"
+    hdiutil attach -readonly -nobrowse -mountpoint "$kdk_mnt" "$kdk_dmg" >/dev/null
+    local kdk_pkg
+    kdk_pkg="$(find "$kdk_mnt" -maxdepth 2 -name '*.pkg' | head -n 1 || true)"
+    if [ -z "$kdk_pkg" ]; then
+        hdiutil detach "$kdk_mnt" -force >/dev/null 2>&1 || true
+        rmdir "$kdk_mnt" 2>/dev/null || true
+        die "No .pkg found inside $kdk_dmg"
+    fi
+    rm -rf "$kdk_dest"
+    pkgutil --expand-full "$kdk_pkg" "$kdk_dest"
+    hdiutil detach "$kdk_mnt" -force >/dev/null 2>&1 || true
+    rmdir "$kdk_mnt" 2>/dev/null || true
+
+    [ -d "$kdk_root/Extensions" ] || die "Expanded KDK missing Extensions/ at $kdk_root"
+    set_config_var "MACOSONIPAD_KDK_ROOT" "$kdk_root"
+    set_config_var "MACOSONIPAD_KEXTPORT" "1"
+    reload_config
+    info "KDK extracted and configured: $kdk_root"
 }
 
 cmd_setup() {
@@ -229,7 +292,9 @@ cmd_setup() {
         command -v ninja >/dev/null 2>&1 || need_brew+=(ninja)
         command -v picotool >/dev/null 2>&1 || need_brew+=(picotool)
         command -v lzfse >/dev/null 2>&1 || need_brew+=(lzfse)
-        if [ "${#need_brew[@]}" -gt 0 ]; then
+        command -v python3.12 >/dev/null 2>&1 || need_brew+=(python@3.12)
+        command -v go >/dev/null 2>&1 || need_brew+=(go)
+        if [ -n "${need_brew[*]-}" ]; then
             info "Installing missing Homebrew packages: ${need_brew[*]}"
             brew install "${need_brew[@]}"
         fi
@@ -268,6 +333,9 @@ cmd_setup() {
         "$REPO/scripts/build-rp2350.sh"
     fi
 
+    # 5b. Auto-download & expand macOS KDK for ported kexts (BT, Pencil, Keychain/Passwords)
+    ensure_kdk
+
     # 6. Auto-download iPadOS + macOS IPSWs (resumable curl) if missing
     if [ ! -s "$IPAD_IPSW" ]; then
         info "Downloading iPadOS IPSW ($IPAD_BUILD) -> $IPAD_IPSW..."
@@ -289,11 +357,20 @@ cmd_setup() {
         make -C "$REPO/keyboard" all
     fi
 
-    # 9. Stage macOS rootfs tar if missing
+    # 9. Stage macOS rootfs tar(s) if missing
     local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
-    if [ ! -s "$base_tar" ]; then
+    local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
+    if [ "$layout" = "split" ]; then
+        local sys_tar="${base_tar%.tar}.system.tar"
+        local data_tar="${base_tar%.tar}.data.tar"
+        local preboot_tar="${base_tar%.tar}.preboot.tar"
+        if [ ! -s "$sys_tar" ] || [ ! -s "$data_tar" ] || [ ! -s "$preboot_tar" ]; then
+            info "Staging macOS $MAC_BUILD split-volume archives (Macintosh HD / Data / Preboot) (requires sudo to preserve exact daemon ownership)..."
+            run_sudo env "PATH=$PATH" "MACOSONIPAD_VOLUME_LAYOUT=split" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+        fi
+    elif [ ! -s "$base_tar" ]; then
         info "Staging macOS $MAC_BUILD rootfs archive -> $base_tar (requires sudo to preserve exact daemon ownership)..."
-        run_sudo "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
+        run_sudo env "PATH=$PATH" "MACOSONIPAD_VOLUME_LAYOUT=single" "$REPO/scripts/build-rootfs-tar.sh" "$base_tar"
     fi
 
     info "Bootstrap complete! Next: flash RP2350 (./run.sh flash-rp2350), fetch APTicket (./run.sh fetch-ticket), and rebuild (./run.sh rebuild)."
@@ -561,13 +638,13 @@ cmd_boot_from_recovery() {
     "$IRECOVERY" -f "$bd/kernelcache.img4"
 
     if [ ! -e /dev/cu.debug-console ]; then
-        info "[6/6] Executing bootx (no /dev/cu.debug-console present — watch the iPad screen)..."
+        warn "[6/6] /dev/cu.debug-console not present — executing bootx without UART verification (watch the iPad screen)."
         "$IRECOVERY" -c bootx
         return 0
     fi
 
     local log_file="$LOG_DIR/${set}-$(date +%Y%m%d-%H%M%S).log"
-    info "[6/6] Executing bootx and capturing SBU UART (up to ${uart_secs}s; auto-stops on panic or single-user prompt) -> $log_file"
+    info "[6/6] Executing bootx and capturing SBU UART (up to ${uart_secs}s; fails non-zero on panic or silent hang) -> $log_file"
     "$PYTHON" - "$IRECOVERY" "$log_file" "$uart_secs" "$single_user" <<'PY'
 import os, select, subprocess, sys, termios, time
 
@@ -589,6 +666,12 @@ panic_done_at = None
 shell_ready_at = None
 last_rx_at = time.monotonic()
 tail_buf = b""
+milestones: list[str] = []
+MILESTONE_MARKERS = [
+    ("kernel", (b"Darwin Kernel Version", b"iBoot", b"Kernel slide:")),
+    ("rootfs", (b"apfs_vfsop_mountroot", b"BSD root:", b"root device")),
+    ("userspace", (b"launchd", b"WindowServer", b"ipad#", b"ipad_ramdiskd")),
+]
 PANIC_START = (b"panic(cpu ", b"Debugger message: panic", b"AppleSMC detected kPanicBegin")
 PANIC_END = (
     b"Please go to https://panic.apple.com",
@@ -623,6 +706,9 @@ with open(log_path, "wb") as lf:
                 sys.stdout.write(d.decode("latin1", "replace"))
                 sys.stdout.flush()
                 tail_buf = (tail_buf + d)[-8192:]
+                for label, pats in MILESTONE_MARKERS:
+                    if label not in milestones and any(m in tail_buf for m in pats):
+                        milestones.append(label)
                 if panic_seen_at is None and any(m in tail_buf for m in PANIC_START):
                     panic_seen_at = last_rx_at
                 if panic_done_at is None and any(m in tail_buf for m in PANIC_END):
@@ -631,12 +717,22 @@ with open(log_path, "wb") as lf:
                         panic_seen_at = last_rx_at
                 if single_user and shell_ready_at is None and any(m in tail_buf for m in SHELL_READY):
                     shell_ready_at = last_rx_at
-p.wait(timeout=10)
+rc = p.wait(timeout=10)
 os.close(fd)
+if panic_seen_at is not None:
+    print(f"\n[macOSOniPad] ERROR: Kernel panic detected ({stopped_reason or 'panic'}; {total} bytes saved to {log_path})", file=sys.stderr)
+    sys.exit(1)
+if rc != 0:
+    print(f"\n[macOSOniPad] ERROR: irecovery bootx exited with status {rc}", file=sys.stderr)
+    sys.exit(rc)
+if total == 0:
+    print(f"\n[macOSOniPad] ERROR: No UART output received after bootx ({secs:.0f}s) — boot did not reach kernel serial (log: {log_path})", file=sys.stderr)
+    sys.exit(1)
+ms_str = ", ".join(milestones) if milestones else "serial-active"
 if stopped_reason:
-    print(f"\n[macOSOniPad] Stopped UART capture early ({stopped_reason}; {total} bytes saved to {log_path})")
+    print(f"\n[macOSOniPad] Boot UART verified ({stopped_reason}; milestones: {ms_str}; {total} bytes saved to {log_path})")
 else:
-    print(f"\n[macOSOniPad] UART capture complete ({total} bytes saved to {log_path})")
+    print(f"\n[macOSOniPad] Boot UART verified (milestones: {ms_str}; {total} bytes saved to {log_path})")
 PY
 }
 
@@ -650,29 +746,43 @@ cmd_install() {
     done
     local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
     local kb_tar="$SCRATCH_DIR/keyboard_overlay.tar"
-    [ -s "$base_tar" ] || die "Missing staged rootfs tar: $base_tar — run ./run.sh setup first."
+    local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 
     info "Checking ipad_ramdiskd connection..."
     "$PYTHON" "$REPO/scripts/install-ramdisk.sh" ping
     info "Existing APFS slices:"
     "$PYTHON" "$REPO/scripts/install-ramdisk.sh" lsdev
 
-    if [ -n "$existing_dev" ]; then
-        info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into existing volume '$existing_dev'..."
-        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --existing-dev "$existing_dev"
+    if [ "$layout" = "split" ] && [ -z "$existing_dev" ]; then
+        local sys_tar="${base_tar%.tar}.system.tar"
+        local data_tar="${base_tar%.tar}.data.tar"
+        local preboot_tar="${base_tar%.tar}.preboot.tar"
+        [ -s "$sys_tar" ] && [ -s "$data_tar" ] && [ -s "$preboot_tar" ] || \
+            die "Missing staged split-volume tarballs (${base_tar%.tar}.{system,data,preboot}.tar) — run ./start.sh setup first."
+        info "Installing real-Mac split APFS layout (Macintosh HD, Data, Preboot, VM) over USB..."
+        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install-split "$sys_tar" "$data_tar" "$preboot_tar"
+        reload_config
+        if [ -s "$kb_tar" ]; then
+            info "Overlaying latest iPadKeyboard.app + TCC daemon onto Data ($DATA_SPEC)..."
+            "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$kb_tar" --existing-dev "$DATA_SPEC" --no-config-update
+        fi
+        printf '%s (Data=%s Preboot=%s VM=%s)\n' "$SYSTEM_SPEC" "$DATA_SPEC" "$PREBOOT_SPEC" "$VM_SPEC" > "$PERSONAL_DIR/.macos_installed"
     else
-        info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into dedicated unencrypted volume '$MACOS_VOLNAME'..."
-        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --volname "$MACOS_VOLNAME"
+        [ -s "$base_tar" ] || die "Missing staged rootfs tar: $base_tar — run ./start.sh setup first."
+        if [ -n "$existing_dev" ]; then
+            info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into existing volume '$existing_dev'..."
+            "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --existing-dev "$existing_dev"
+        else
+            info "Streaming $(du -h "$base_tar" | awk '{print $1}') macOS rootfs into dedicated unencrypted volume '$MACOS_VOLNAME'..."
+            "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$base_tar" --volname "$MACOS_VOLNAME"
+        fi
+        reload_config
+        if [ -s "$kb_tar" ]; then
+            info "Overlaying latest iPadKeyboard.app + TCC daemon onto $SYSTEM_SPEC..."
+            "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$kb_tar" --existing-dev "$SYSTEM_SPEC" --no-config-update
+        fi
+        printf '%s\n' "$SYSTEM_SPEC" > "$PERSONAL_DIR/.macos_installed"
     fi
-
-    # Re-source config.env to pick up the exact SYSTEM_SPEC (/dev/disk1s<N>)
-    reload_config
-    if [ -s "$kb_tar" ]; then
-        info "Overlaying latest iPadKeyboard.app + TCC daemon onto $SYSTEM_SPEC..."
-        "$PYTHON" "$REPO/scripts/install-ramdisk.sh" install "$kb_tar" --existing-dev "$SYSTEM_SPEC"
-    fi
-
-    printf '%s\n' "$SYSTEM_SPEC" > "$PERSONAL_DIR/.macos_installed"
 
     info "Rebuilding macos27.3-${BOARD} bootset for $ROOT_DEV ($SYSTEM_SPEC)..."
     cmd_rebuild
@@ -845,7 +955,7 @@ wizard_configure_env() {
         fi
     fi
 
-    # KDK check (required when MACOSONIPAD_KEXTPORT=1 for Bluetooth, Apple Pencil pairing, Keychain/Passwords)
+    # KDK check (auto-downloaded in Step 2 from Dortania mirror if not already installed)
     printf '\nKernel Debug Kit (KDK) for macOS build %s:\n' "${MAC_BUILD:-26C62}"
     local kdk_found=""
     if kdk_found="$(detect_kdk_root)"; then
@@ -854,69 +964,23 @@ wizard_configure_env() {
         set_config_var "MACOSONIPAD_KEXTPORT" "1"
         reload_config
     else
-        printf '  [!] No macOS %s KDK detected yet.\n' "${MAC_BUILD:-26C62}"
-        printf '      The KDK enables Bluetooth, Apple Pencil pairing, Passwords/Keychain, and EncryptedArchive.\n'
-        printf '      To install it:\n'
-        printf '        1. Download "Kernel Debug Kit" for macOS build %s from developer.apple.com/download/all/\n' "${MAC_BUILD:-26C62}"
-        printf '        2. Open the .dmg and install KernelDebugKit.pkg (installs to /Library/Developer/KDKs/).\n\n'
-        printf '  Options:\n'
-        printf '    1) I just installed it — re-check now\n'
-        printf '    2) Enter a custom path to <KDK>/System/Library\n'
-        printf '    3) Continue without KDK for now (sets MACOSONIPAD_KEXTPORT=0; can enable later)\n'
-        while true; do
-            printf '  Choose [1/2/3]: '
-            local kchoice
-            read -r kchoice
-            case "$kchoice" in
-                1)
-                    if kdk_found="$(detect_kdk_root)"; then
-                        printf '  [OK] Detected KDK at: %s\n' "$kdk_found"
-                        set_config_var "MACOSONIPAD_KDK_ROOT" "$kdk_found"
-                        set_config_var "MACOSONIPAD_KEXTPORT" "1"
-                        reload_config
-                        break
-                    else
-                        warn "Still not found under /Library/Developer/KDKs/ or $SCRATCH_DIR/kdk_${MAC_BUILD:-26C62}/."
-                    fi
-                    ;;
-                2)
-                    printf '  Path to <KDK>/System/Library (or .kdk bundle): '
-                    local custom_kdk
-                    read -r custom_kdk
-                    custom_kdk="${custom_kdk/#\~/$HOME}"
-                    if [ -d "$custom_kdk/System/Library/Extensions" ]; then
-                        custom_kdk="$custom_kdk/System/Library"
-                    fi
-                    if [ -d "$custom_kdk/Extensions" ]; then
-                        set_config_var "MACOSONIPAD_KDK_ROOT" "$custom_kdk"
-                        set_config_var "MACOSONIPAD_KEXTPORT" "1"
-                        reload_config
-                        info "Using KDK at $custom_kdk"
-                        break
-                    else
-                        warn "Directory '$custom_kdk/Extensions' does not exist."
-                    fi
-                    ;;
-                3)
-                    set_config_var "MACOSONIPAD_KEXTPORT" "0"
-                    reload_config
-                    info "Set MACOSONIPAD_KEXTPORT=0 in config.env (you can install the KDK and re-run ./start.sh anytime)."
-                    break
-                    ;;
-                *)
-                    printf '  Please enter 1, 2, or 3.\n'
-                    ;;
-            esac
-        done
+        printf '  [*] No local KDK found yet — Step 2 will download & extract it automatically (~1.2 GB).\n'
+        set_config_var "MACOSONIPAD_KEXTPORT" "1"
+        reload_config
     fi
 }
 
 wizard_print_status() {
     local base_tar="$SCRATCH_DIR/macos27.3-${MAC_BUILD}-ipad.tar"
+    local layout="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
     local m_tools="[ ]" m_uf2="[ ]" m_tar="[ ]" m_tkt="[ ]" m_boot="[ ]" m_inst="[ ]"
     [ -x "$REPO/.venv/bin/python" ] && [ -x "$MACVDMTOOL" ] && m_tools="[x]"
     [ -s "$RP2350_UF2" ] && m_uf2="[x]"
-    [ -s "$base_tar" ] && m_tar="[x]"
+    if [ "$layout" = "split" ]; then
+        [ -s "${base_tar%.tar}.system.tar" ] && [ -s "${base_tar%.tar}.data.tar" ] && [ -s "${base_tar%.tar}.preboot.tar" ] && m_tar="[x]"
+    else
+        [ -s "$base_tar" ] && m_tar="[x]"
+    fi
     [ -s "$APTICKET" ] && m_tkt="[x]"
     [ -s "$REPO/out/boot/macos27.3-${BOARD}/kernelcache.img4" ] && \
         [ -s "$REPO/out/boot/ramdisk27.3-${BOARD}/ramdisk.img4" ] && m_boot="[x]"

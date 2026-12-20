@@ -31,9 +31,9 @@ $(OUTDIR)/libAppleCVHWA_ipad.dylib: cvhwa_glue.c | $(OUTDIR)
 		-o $@ $<
 	codesign -f -s - --timestamp=none $@
 
-$(OUTDIR)/apfs_boot_util: apfs_boot_util.c | $(OUTDIR)
-	$(CC) $(CFLAGS) -o $@ $<
-	codesign -f -s - --timestamp=none $@
+$(OUTDIR)/apfs_boot_util: apfs_boot_util.c apfs_boot_util.entitlements | $(OUTDIR)
+	$(CC) $(CFLAGS) -framework CoreFoundation -framework IOKit -o $@ $<
+	codesign -f -s - --timestamp=none --entitlements apfs_boot_util.entitlements $@
 
 $(OUTDIR)/absentd: absentd.c | $(OUTDIR)
 	$(CC) $(CFLAGS) -o $@ $<

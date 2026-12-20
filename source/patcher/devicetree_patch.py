@@ -137,6 +137,7 @@ def patch_devicetree_for_macos(
     boot_uuid: str | None = None,
     boot_manifest_hash: str | None = None,
     preboot_spec: str | None = None,
+    vm_spec: str | None = None,
     enable_aop: bool = False,
     enable_macaudio: bool = False,
 ) -> list[str]:
@@ -321,7 +322,7 @@ def patch_devicetree_for_macos(
                     entry.set_prop("vol.fs_spec", data_spec.encode("ascii") + b"\x00")
                     entry.set_prop("vol.fs_file", b"/System/Volumes/Data\x00")
                     entry.set_prop("vol.fs_type", b"rw\x00")
-                    entry.set_prop("vol.fs_mntopts", b"nodev\x00")
+                    entry.set_prop("vol.fs_mntopts", b"nodev,nobrowse\x00")
                     kept.append(entry)
                     changes.append(f"/filesystems/fstab/data-vol -> /System/Volumes/Data (rw, spec={data_spec})")
                 elif entry.name == "preboot-vol" and preboot_spec:
@@ -332,6 +333,15 @@ def patch_devicetree_for_macos(
                     kept.append(entry)
                     changes.append(f"/filesystems/fstab/preboot-vol -> /System/Volumes/Preboot (rw, spec={preboot_spec})")
             fstab.children = kept
+            if vm_spec:
+                vm_node = fstab.ensure_child("vm-vol")
+                vm_node.set_prop("vol.fs_spec", vm_spec.encode("ascii") + b"\x00")
+                vm_node.set_prop("vol.fs_file", b"/System/Volumes/VM\x00")
+                vm_node.set_prop("vol.fs_type", b"rw\x00")
+                vm_node.set_prop("vol.fs_mntopts", b"noexec,noatime,nobrowse\x00")
+                vm_node.set_prop("vol.fs_role", struct.pack("<I", 0x8))
+                vm_node.set_prop("vol.fs_name", b"VM\x00")
+                changes.append(f"/filesystems/fstab/vm-vol -> /System/Volumes/VM (rw, spec={vm_spec})")
             # Still prune xART/SEP auto-boot until iSCPreboot/gigalocker support is implemented
             sep_nub = root.resolve("/arm-io/sep/iop-sep-nub")
             if sep_nub is not None:

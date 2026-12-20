@@ -11,15 +11,23 @@ static void *g_ioacc = NULL;
 static void enable_awc(void) {
     if (!g_ioacc) g_ioacc = dlopen("/usr/lib/libIOAccessoryManager.dylib", RTLD_LAZY);
     if (!g_ioacc) { NSLog(@"[pencil_pair] dlopen libIOAccessoryManager failed"); return; }
-    typedef uint32_t (*allow_fn)(int, uint32_t);
-    typedef uint32_t (*pwr_fn)(int, int);
+    typedef io_service_t (*get_svc_fn)(int);
+    typedef IOReturn (*allow_fn)(io_connect_t, uint32_t);
+    typedef IOReturn (*pwr_fn)(io_connect_t, uint32_t);
+    get_svc_fn get_svc = (get_svc_fn)dlsym(g_ioacc, "IOAccessoryManagerGetServiceWithPrimaryPort");
     allow_fn fn_allow = (allow_fn)dlsym(g_ioacc, "IOAccessoryManagerAllowFeatures");
     pwr_fn fn_pwr = (pwr_fn)dlsym(g_ioacc, "IOAccessoryManagerConfigurePower");
-    if (fn_allow && fn_pwr) {
-        uint32_t r1 = fn_allow(257, 0xF0000);
-        uint32_t r2 = fn_pwr(257, 3);
+    if (!get_svc || !fn_allow || !fn_pwr) return;
+    io_service_t svc = get_svc(257);
+    if (!svc) return;
+    io_connect_t conn = IO_OBJECT_NULL;
+    if (IOServiceOpen(svc, mach_task_self(), 0, &conn) == KERN_SUCCESS) {
+        IOReturn r1 = fn_allow(conn, 0xF0000u);
+        IOReturn r2 = fn_pwr(conn, 3u);
         NSLog(@"[pencil_pair] awc_enable: allow=0x%x power=0x%x", r1, r2);
+        IOServiceClose(conn);
     }
+    IOObjectRelease(svc);
 }
 
 static NSString *hex_str(NSData *d) {
@@ -82,6 +90,7 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 @property (nonatomic, assign) BOOL pairingStarted;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL paired;
+@property (nonatomic, assign) BOOL daemonMode;
 @property (nonatomic, strong) NSMutableSet *seenPeripherals;
 @end
 
@@ -186,8 +195,10 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 - (void)blePairing:(id)provider accessoryAttached:(NSString *)acc blePairingUUID:(NSData *)uuid accInfoDict:(NSDictionary *)info supportedPairTypes:(NSData *)types {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSLog(@"[pencil_pair] ATTACHED acc=%@ uuid=%@ types=%@", acc, hex_str(uuid), hex_str(types));
+        [self cleanup];
         self.accUID = acc;
         self.bleUUID = uuid;
+        self.paired = NO;
         self.updatesStarted = NO;
         self.pairingStarted = NO;
         self.oobData = nil;
@@ -198,7 +209,15 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 }
 
 - (void)blePairing:(id)provider accessoryDetached:(NSString *)acc blePairingUUID:(NSData *)uuid {
-    NSLog(@"[pencil_pair] DETACHED acc=%@ uuid=%@", acc, hex_str(uuid));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSLog(@"[pencil_pair] DETACHED acc=%@ uuid=%@", acc, hex_str(uuid));
+        [self cleanup];
+        self.paired = NO;
+        self.pairingStarted = NO;
+        self.target = nil;
+        self.oobData = nil;
+        self.pencilMac = nil;
+    });
 }
 
 - (void)blePairingStateUpdate:(id)provider validMask:(uint32_t)mask btRadioOn:(BOOL)radio pairingState:(int)state pairingModeOn:(BOOL)mode accessory:(NSString *)acc blePairingUUID:(NSData *)uuid {
@@ -285,10 +304,13 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
     if (_scanning) { [_central stopScan]; _scanning = NO; }
     if (_provider && _accUID && _bleUUID) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(_provider, NSSelectorFromString(@"stopBLEUpdates:blePairingUUID:"), _accUID, _bleUUID);
+        _updatesStarted = NO;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        exit(0);
-    });
+    if (!_daemonMode) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            exit(0);
+        });
+    }
 }
 
 - (void)cleanup {
@@ -301,10 +323,13 @@ static NSData *get_local_bt_mac(NSString *overrideMac) {
 
 - (void)pairingAgent:(id)agent peerDidFailToCompletePairing:(id)peer error:(NSError *)error {
     NSLog(@"[pencil_pair] PAIR_FAIL peer=%@ err=%@", peer, error);
+    _pairingStarted = NO;
 }
 
 - (void)pairingAgent:(id)agent peerDidUnpair:(id)peer {
     NSLog(@"[pencil_pair] PAIR_UNPAIR peer=%@", peer);
+    _paired = NO;
+    _pairingStarted = NO;
 }
 
 @end
@@ -313,25 +338,29 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *overrideMac = nil;
         BOOL doAwc = NO;
+        BOOL daemonMode = NO;
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--mac") == 0 && i + 1 < argc) overrideMac = @(argv[++i]);
             if (strcmp(argv[i], "--enable-awc") == 0) doAwc = YES;
+            if (strcmp(argv[i], "--daemon") == 0) daemonMode = YES;
         }
         NSData *mac = get_local_bt_mac(overrideMac);
         PencilPairer *p = [[PencilPairer alloc] initWithLocalMac:mac];
-        (void)p;
+        p.daemonMode = daemonMode;
         if (doAwc) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 enable_awc();
             });
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            NSLog(@"[pencil_pair] timeout exiting");
-            [p cleanup];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                exit(0);
+        if (!daemonMode) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                NSLog(@"[pencil_pair] timeout exiting");
+                [p cleanup];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    exit(0);
+                });
             });
-        });
+        }
         [[NSRunLoop mainRunLoop] run];
     }
     return 0;

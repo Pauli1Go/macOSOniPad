@@ -8,10 +8,20 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 _ENV_SYSTEM_SPEC="${SYSTEM_SPEC:-}"
 _ENV_DATA_SPEC="${DATA_SPEC:-}"
 _ENV_PREBOOT_SPEC="${PREBOOT_SPEC:-}"
+_ENV_VM_SPEC="${VM_SPEC:-}"
+_ENV_ROOT_DEV="${ROOT_DEV:-}"
+_ENV_BOOT_ARGS="${BOOT_ARGS:-}"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
 [ -n "$_ENV_SYSTEM_SPEC" ] && SYSTEM_SPEC="$_ENV_SYSTEM_SPEC"
 [ -n "$_ENV_DATA_SPEC" ] && DATA_SPEC="$_ENV_DATA_SPEC"
 [ -n "$_ENV_PREBOOT_SPEC" ] && PREBOOT_SPEC="$_ENV_PREBOOT_SPEC"
+[ -n "$_ENV_VM_SPEC" ] && VM_SPEC="$_ENV_VM_SPEC"
+if [ -n "$_ENV_ROOT_DEV" ]; then
+    ROOT_DEV="$_ENV_ROOT_DEV"
+    BOOT_ARGS="${BOOT_ARGS/rd=disk[0-9]*s[0-9]*/$ROOT_DEV}"
+fi
+[ -n "$_ENV_BOOT_ARGS" ] && BOOT_ARGS="$_ENV_BOOT_ARGS"
+export SYSTEM_SPEC DATA_SPEC PREBOOT_SPEC VM_SPEC
 
 NAME="${1:-macos27.3-${BOARD}}"
 OUT="$REPO/out/boot/$NAME"
@@ -68,7 +78,8 @@ dt_changes = patch_devicetree_for_macos(
     system_spec=system_spec or None,
     data_spec=os.environ.get("DATA_SPEC") or None,
     preboot_spec=os.environ.get("PREBOOT_SPEC") or None,
-    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "single") != "split"),
+    vm_spec=os.environ.get("VM_SPEC") or None,
+    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "split") != "split"),
     enable_aop=(os.environ.get("MACOSONIPAD_ENABLE_AOP", "1") == "1"),
     enable_macaudio=(os.environ.get("MACOSONIPAD_MACAUDIO", "1") == "1"),
     boot_uuid=system_uuid or None,
@@ -167,7 +178,7 @@ print(
 fk = apply_all_kernel_patches(
     paths["kernel"],
     out / "kernelcache.raw",
-    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "single") != "split"),
+    single_volume=(os.environ.get("MACOSONIPAD_VOLUME_LAYOUT", "split") != "split"),
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")

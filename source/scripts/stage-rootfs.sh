@@ -11,6 +11,7 @@
 #   --no-sudo-check   Allow running without root (for non-root sparseimage offline testing)
 set -euo pipefail
 export COPYFILE_DISABLE=1
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$REPO/config.env" ] && source "$REPO/config.env" || source "$REPO/config.env.example"
@@ -45,8 +46,10 @@ maybe_chown() {
     fi
 }
 
-echo "[1/9] Building scoped arm64e helpers (libagxa12_macos_glue.dylib, absentd, apfs_boot_util)..."
-make -C "$REPO/shims" all
+echo "[1/9] Ensuring scoped arm64e helpers (libagxa12_macos_glue.dylib, absentd, apfs_boot_util) are built..."
+if [ ! -x "$REPO/out/shims/apfs_boot_util" ] || [ ! -x "$REPO/out/shims/pencil_hid_bridge" ] || [ ! -f "$REPO/out/shims/libagxa12_macos_glue.dylib" ]; then
+    make -C "$REPO/shims" all
+fi
 
 # --- Locate or decrypt IPAD_BUILD (24C69) & MAC_BUILD (26C62) FS DMGs + Cryptex1,AppOS ---
 IB="${IPAD_BUILD:-24C69}"
@@ -152,14 +155,14 @@ echo "[2/9] Mounting decrypted ${MB}, ${MB} AppOS+SystemOS Cryptexes, and ${IB} 
 mkdir -p "$MAC_MNT" "$IPAD_MNT" "$APP_MNT" "$SYSOS_MNT"
 OWNERS_ARGS=()
 [ "$IS_ROOT" -eq 1 ] && OWNERS_ARGS=(-owners on)
-hdiutil attach -readonly -nobrowse "${OWNERS_ARGS[@]}" -mountpoint "$MAC_MNT" "$MAC_FS_DMG" >/dev/null
+hdiutil attach -readonly -nobrowse ${OWNERS_ARGS[@]+"${OWNERS_ARGS[@]}"} -mountpoint "$MAC_MNT" "$MAC_FS_DMG" >/dev/null
 ATTACHED_MAC=1
-hdiutil attach -readonly -nobrowse "${OWNERS_ARGS[@]}" -mountpoint "$IPAD_MNT" "$IPAD_FS_DMG" >/dev/null
+hdiutil attach -readonly -nobrowse ${OWNERS_ARGS[@]+"${OWNERS_ARGS[@]}"} -mountpoint "$IPAD_MNT" "$IPAD_FS_DMG" >/dev/null
 ATTACHED_IPAD=1
-hdiutil attach -readonly -nobrowse "${OWNERS_ARGS[@]}" -mountpoint "$APP_MNT" "$APP_CRYPTEX_DMG" >/dev/null
+hdiutil attach -readonly -nobrowse ${OWNERS_ARGS[@]+"${OWNERS_ARGS[@]}"} -mountpoint "$APP_MNT" "$APP_CRYPTEX_DMG" >/dev/null
 ATTACHED_APP=1
 if [ -n "$SYSOS_CRYPTEX_DMG" ]; then
-    hdiutil attach -readonly -nobrowse "${OWNERS_ARGS[@]}" -mountpoint "$SYSOS_MNT" "$SYSOS_CRYPTEX_DMG" >/dev/null
+    hdiutil attach -readonly -nobrowse ${OWNERS_ARGS[@]+"${OWNERS_ARGS[@]}"} -mountpoint "$SYSOS_MNT" "$SYSOS_CRYPTEX_DMG" >/dev/null
     ATTACHED_SYSOS=1
 fi
 
@@ -333,18 +336,14 @@ if [ -f "$REPO/out/shims/libAppleCVHWA_ipad.dylib" ]; then
     cp "$REPO/out/shims/libAppleCVHWA_ipad.dylib" "$TRANSPLANTED_DIR/libAppleCVHWA_ipad.dylib"
 fi
 
-VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-single}"
+VOLUME_LAYOUT="${MACOSONIPAD_VOLUME_LAYOUT:-split}"
 CRYPTEX_MODE="${MACOSONIPAD_CRYPTEX:-symlink}"
 
 APFS_BU="$TARGET/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util"
-if [ "$VOLUME_LAYOUT" != "split" ]; then
-    if [ -f "$APFS_BU" ] && [ ! -f "${APFS_BU}.orig" ]; then
-        mv "$APFS_BU" "${APFS_BU}.orig"
-    fi
-    install -m 755 "$REPO/out/shims/apfs_boot_util" "$APFS_BU"
-else
-    echo "  [*] Split-volume mode: preserving stock macOS apfs_boot_util"
+if [ -f "$APFS_BU" ] && [ ! -f "${APFS_BU}.orig" ]; then
+    mv "$APFS_BU" "${APFS_BU}.orig"
 fi
+install -m 755 "$REPO/out/shims/apfs_boot_util" "$APFS_BU"
 
 # Ensure stock /sbin/launchd is untouched (restore if a previous run installed launchd_wrapper)
 if [ -f "$TARGET/sbin/launchd.real" ]; then
@@ -1061,10 +1060,6 @@ cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
     <true/>
     <key>com.apple.endpointsecurity.endpointsecurityd</key>
     <true/>
-    <!-- Crashes on single-volume layout (POBaseSystemSupport: Unable to get system volume len: -1),
-         hanging Safari SOAuthorizationCoordinator::canPerformAuthorizationWithURL on every navigation -->
-    <key>com.apple.AppSSODaemon</key>
-    <true/>
     <!-- Suppresses erroneous "Your Mac has been updated to 27.3" banner on every boot
          (softwareupdated is disabled) -->
     <key>com.apple.SoftwareUpdateNotificationManager</key>
@@ -1081,13 +1076,14 @@ cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
 PLIST
 
 if [ "$VOLUME_LAYOUT" != "split" ]; then
-    # mds aborts on single-volume layout (MDSDiskStorePolicy.m:609: Expected boot data disk
-    # to be non-null). While launchd holds its Mach port open during SIGABRT throttling, every
-    # sync XPC call (Finder MDQueryExecute, TextEdit DS_CFURLSetTagProperty, Preview
-    # MDItemCreateWithURL) hangs for minutes.
-    for _mds_svc in com.apple.metadata.mds com.apple.metadata.mds.index com.apple.metadata.mds.scan com.apple.metadata.mds.spindump com.apple.metadata.mds.stores; do
-        /usr/libexec/PlistBuddy -c "Add :${_mds_svc} bool true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" 2>/dev/null || \
-            /usr/libexec/PlistBuddy -c "Set :${_mds_svc} true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist"
+    # mds & AppSSODaemon abort on single-volume layout (no separate System/Data volumes).
+    # While launchd holds their Mach ports open during SIGABRT throttling, sync XPC calls
+    # (Finder MDQueryExecute, TextEdit, Preview, Safari SOAuthorizationCoordinator) hang.
+    for _single_svc in \
+        com.apple.metadata.mds com.apple.metadata.mds.index com.apple.metadata.mds.scan \
+        com.apple.metadata.mds.spindump com.apple.metadata.mds.stores com.apple.AppSSODaemon; do
+        /usr/libexec/PlistBuddy -c "Add :${_single_svc} bool true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :${_single_svc} true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist"
     done
 fi
 
@@ -1311,7 +1307,7 @@ cat > "$BTM_LD_DIR/com.macosonipad.awc-enable.plist" <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>i=0; while [ "$i" -lt 120 ]; do if /usr/local/bin/awc_enable &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; i=$((i+1)); sleep 0.5; done; exit 0</string>
+        <string>i=0; while [ "$i" -lt 120 ]; do if /usr/local/bin/awc_enable &gt;/dev/null 2&gt;&amp;1; then break; fi; i=$((i+1)); sleep 0.5; done; sleep 15; /usr/local/bin/awc_enable &gt;/dev/null 2&gt;&amp;1 || true; sleep 15; /usr/local/bin/awc_enable &gt;/dev/null 2&gt;&amp;1 || true; exit 0</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1320,6 +1316,32 @@ cat > "$BTM_LD_DIR/com.macosonipad.awc-enable.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.awc-enable.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.awc-enable.plist"
+
+# Stage Apple Pencil 2 OOB BLE pairing daemon (answers CoreAccessories ACCBLEPairingProvider on magnetic snap)
+cat > "$BTM_LD_DIR/com.macosonipad.pencil-pair.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.pencil-pair</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/pencil_pair</string>
+        <string>--daemon</string>
+        <string>--enable-awc</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardErrorPath</key>
+    <string>/tmp/pencil_pair.log</string>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.pencil-pair.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.pencil-pair.plist"
 
 # Stage Apple Pencil 2 virtual HID Pen bridge (Z2 0x0D:0x20 + BLE Force 0xFF00:0x11 -> standard HID Pen)
 cat > "$BTM_LD_DIR/com.macosonipad.pencil-bridge.plist" <<'PLIST'

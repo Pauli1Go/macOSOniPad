@@ -6503,7 +6503,8 @@ def apply_all_kernel_patches(
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
     patch_audio_hide_aux_devices(fk)
-    patch_audio_speaker_name(fk)
+    if os.environ.get("MACOSONIPAD_MACAUDIO", "1") != "1":
+        patch_audio_speaker_name(fk)
     patch_battery_bpcc(fk)
     patch_bsd_disable_pac_shared_region_id(fk)
     patch_bsd_disable_jit_fatal_exceptions(fk)

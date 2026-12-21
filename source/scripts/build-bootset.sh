@@ -63,9 +63,11 @@ r_ibss = patch_iboot(ibss_src, out / "iBSS.patched.raw")
 r_ibec = patch_iboot(ibec_src, out / "iBEC.patched.raw", bootargs=bootargs)
 single_bootargs = f"-s {bootargs}" if "-s " not in f"{bootargs} " else bootargs
 patch_iboot(ibec_src, out / "iBEC-single.patched.raw", bootargs=single_bootargs)
+r_stick = patch_iboot(ibss_src, out / "iBSS-stick.patched.raw", bootargs=bootargs, stick_fsboot=True)
 print(
     f"  iBSS ({ibss_src.name}) img4_cb={r_ibss.img4_cb_off:#x}; "
-    f"iBEC ({ibec_src.name}) boot-args={r_ibec.bootargs_site_off:#x} -> {r_ibec.bootargs_cave_off:#x} (+ single-user -s)"
+    f"iBEC ({ibec_src.name}) boot-args={r_ibec.bootargs_site_off:#x} -> {r_ibec.bootargs_cave_off:#x} (+ single-user -s); "
+    f"iBSS-stick fsboot patches={len(r_stick.stick_fsboot_patches or {})}"
 )
 
 bmh = None
@@ -215,6 +217,16 @@ else
         "$IPSW" img4 im4p create --type rkrn --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/kernelcache.im4p"
         "$IPSW" img4 create --im4p "$OUT/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/kernelcache.img4"
     fi
+
+    # Also emit fsboot-tagged IMG4s (dtre / trst / krnl) for standalone RP2350 NVMe stick boot
+    mkdir -p "$OUT/fsboot"
+    "$IPSW" img4 im4p create --type dtre "$OUT/devicetree.raw" -o "$OUT/fsboot/devicetree.im4p"
+    "$IPSW" img4 create --im4p "$OUT/fsboot/devicetree.im4p" --im4m "$IM4M" --output "$OUT/fsboot/devicetree.img4"
+    "$IPSW" img4 im4p create --type trst "$OUT/trustcache.raw" -o "$OUT/fsboot/StaticTrustCache.im4p"
+    "$IPSW" img4 create --im4p "$OUT/fsboot/StaticTrustCache.im4p" --im4m "$IM4M" --output "$OUT/fsboot/StaticTrustCache.img4"
+    "$IPSW" img4 im4p create --type krnl --compress lzfse_iboot "$OUT/kernelcache.raw" -o "$OUT/fsboot/kernelcache.im4p"
+    "$IPSW" img4 create --im4p "$OUT/fsboot/kernelcache.im4p" --im4m "$IM4M" --output "$OUT/fsboot/kernelcache"
+    rm -f "$OUT/fsboot"/*.im4p
 fi
 
 echo "[4/5] Verifying patched DeviceTree with ipsw dtree..."

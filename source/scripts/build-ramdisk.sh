@@ -183,6 +183,7 @@ print(f"  Ramdisk TrustCache v2: {n_cd} cdhashes ({len(raw_tc)} bytes, incl. ipa
 fk = apply_all_kernel_patches(
     paths["kernel"],
     out / "kernelcache.raw",
+    restore_ramdisk=True,
 )
 print(f"  KernelCache ({paths['kernel'].name}): {len(fk.patches)} patches applied, corecrypto FIPS={fk.verify_corecrypto_fips()}")
 (out / "BOOTARGS.txt").write_text(bootargs + "\n")

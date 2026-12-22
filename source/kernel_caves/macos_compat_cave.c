@@ -1669,6 +1669,54 @@ static inline void ns64_write_q(char *st, uint32_t reg, const union neon_q *src)
 
 extern void ml_sign_thread_state(void *st, uint64_t pc, uint64_t cpsr,
                                  uint64_t lr, uint64_t x16, uint64_t x17);
+extern void ml_phys_write_data(uint64_t paddr, uint64_t val_lo, uint64_t val_hi, int size);
+
+/* Translate an EL0 VA for write under the thread's active APRR_EL0 (honors
+ * pthread_jit_write_protect_np(0)) and store nbytes (1/2/4/8) via physmap.
+ * Needed because __bcopyout() uses EL1 stores under APRR_EL1, where MAP_JIT
+ * PTEs are read-only and always fail with EFAULT even when EL0 has write access. */
+static int stlur_jit_write(uint64_t addr, uint64_t v, uint64_t nbytes) {
+    uint8_t probe = 0;
+    if (copyin(addr, &probe, 1u) != 0) return -1;
+    uint64_t clean = addr & 0x00FFFFFFFFFFFFFFULL;
+    if (((clean & 0xFFFULL) + nbytes) <= 0x1000ULL) {
+        uint64_t daif, par;
+        __asm__ volatile(
+            "mrs %0, daif\n"
+            "msr daifset, #3\n"
+            "at s1e0w, %2\n"
+            "isb\n"
+            "mrs %1, par_el1\n"
+            "msr daif, %0\n"
+            : "=&r"(daif), "=&r"(par)
+            : "r"(clean)
+            : "memory"
+        );
+        if (par & 1ULL) return -1;
+        uint64_t pa = (par & 0x0000FFFFFFFFF000ULL) | (clean & 0xFFFULL);
+        ml_phys_write_data(pa, v, 0ULL, (int)nbytes);
+        return 0;
+    }
+    for (uint64_t i = 0; i < nbytes; i++) {
+        uint64_t bva = clean + i;
+        uint64_t daif, par;
+        __asm__ volatile(
+            "mrs %0, daif\n"
+            "msr daifset, #3\n"
+            "at s1e0w, %2\n"
+            "isb\n"
+            "mrs %1, par_el1\n"
+            "msr daif, %0\n"
+            : "=&r"(daif), "=&r"(par)
+            : "r"(bva)
+            : "memory"
+        );
+        if (par & 1ULL) return -1;
+        uint64_t pa = (par & 0x0000FFFFFFFFF000ULL) | (bva & 0xFFFULL);
+        ml_phys_write_data(pa, (v >> (i * 8u)) & 0xFFULL, 0ULL, 1);
+    }
+    return 0;
+}
 
 static inline void ss64_finish_emulate(char *st, uint64_t new_pc) {
     *(uint64_t *)(st + 0x108u) = new_pc;
@@ -1788,7 +1836,9 @@ int emulate_armv84_el0(void *state_ptr, uint32_t ec) {
                 /* STLUR{B,H, , } */
                 uint64_t v = ss64_get_x(st, rt, 0);
                 __asm__ volatile("dmb ish\n" ::: "memory");
-                if (copyout(&v, addr, nbytes) != 0) return 0;
+                if (copyout(&v, addr, nbytes) != 0) {
+                    if (stlur_jit_write(addr, v, nbytes) != 0) return 0;
+                }
             } else {
                 /* LDAPUR{B,H, , ,SB,SH,SW} */
                 uint64_t v = 0;
@@ -2264,17 +2314,36 @@ int ioacc_configure_power_wrap(void *mgr, uint32_t mode) {
 }
 
 static uint32_t g_corpse_log_cnt;
+static const char k_fmt_abort[] = "[user-abort] pid=%d ns=%llu code=%llu msg=%s\n";
 
 int diag_corpse_pid_wrap(void *proc) {
     int pid = diag_corpse_pid_orig(proc);
-    if ((g_corpse_log_cnt++ & 0x3u) == 0u) {
+    uint32_t idx = g_corpse_log_cnt++;
+    if (idx < 12u || (idx & 0x7u) == 0u) {
         const char *u = (const char *)current_thread_upcb();
         if ((int64_t)(uintptr_t)u < 0 && *(const uint32_t *)u == 0x15u) {
-            darwin_printf4(k_fmt_sigtrap,
-                           (uint64_t)*(const uint32_t *)(u + 0x120u),
-                           *(const uint64_t *)(u + 0x108u),
-                           *(const uint64_t *)(u + 0xf8u) & 0x0000007fffffffffULL,
-                           *(const uint64_t *)(u + 0x118u));
+            uint32_t esr = *(const uint32_t *)(u + 0x120u);
+            if (esr == 0x56000080u) {
+                uint64_t ns = *(const uint64_t *)(u + 0x08u);
+                uint64_t code = *(const uint64_t *)(u + 0x10u);
+                uint64_t umsg = *(const uint64_t *)(u + 0x28u);
+                char msg[96];
+                msg[0] = '\0';
+                if (umsg >= 0x10000u && umsg < 0x0000800000000000ULL) {
+                    if (copyin(umsg, msg, sizeof(msg) - 1u) == 0) {
+                        msg[sizeof(msg) - 1u] = '\0';
+                    } else {
+                        msg[0] = '\0';
+                    }
+                }
+                darwin_printf4(k_fmt_abort, (uint64_t)(uint32_t)pid, ns, code, (uint64_t)(uintptr_t)msg);
+            } else {
+                darwin_printf4(k_fmt_sigtrap,
+                               (uint64_t)esr,
+                               *(const uint64_t *)(u + 0x108u),
+                               *(const uint64_t *)(u + 0xf8u) & 0x0000007fffffffffULL,
+                               *(const uint64_t *)(u + 0x118u));
+            }
         }
     }
     return pid;

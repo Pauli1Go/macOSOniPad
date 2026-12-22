@@ -160,8 +160,8 @@ static void fl_init_table(void *ctx) {
 int fl_should_noop_root_rw(void *covered_vp, uint32_t mnt_flags) {
     if (__atomic_load_n(&g_fl_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
-    /* MNT_UPDATE (0x10000) without MNT_RDONLY (0x1) */
-    if ((mnt_flags & 0x10001u) != 0x10000u)
+    /* MNT_UPDATE (0x10000) on `/` */
+    if ((mnt_flags & 0x10000u) == 0)
         return 0;
     if (!covered_vp)
         return 0;
@@ -169,9 +169,19 @@ int fl_should_noop_root_rw(void *covered_vp, uint32_t mnt_flags) {
     if (!mp)
         return 0;
     const char *mnton = (const char *)mp + 0xe4;
-    if (mnton[0] == '/' && mnton[1] == '\0')
-        return 1;
-    return 0;
+    if (mnton[0] != '/' || mnton[1] != '\0')
+        return 0;
+    /* Allow explicit maintenance `mount -u -w -o nobrowse /` (MNT_DONTBROWSE = 0x100000),
+     * clearing MNTK_SYSTEM (0x40 at +0x74) while rw and restoring it on `mount -u -r /`. */
+    if (mnt_flags & 0x1u) {
+        *(volatile uint32_t *)((char *)mp + 0x74) |= 0x40u;
+        return 0;
+    }
+    if (mnt_flags & 0x100000u) {
+        *(volatile uint32_t *)((char *)mp + 0x74) &= ~0x40u;
+        return 0;
+    }
+    return 1;
 }
 
 /* Called right after _mount_common returns 0 inside ___mac_mount. */

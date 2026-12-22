@@ -10,6 +10,9 @@
  *   - FEAT_FRINTTS (ARMv8.5-A): FRINT32Z, FRINT32X, FRINT64Z, FRINT64X
  *     (scalar single/double and AdvSIMD 2S/4S/2D), emitted unconditionally by
  *     macOS arm64e JavaScriptCore JIT (DFG/FTL/B3) and absent on A12Z (v8.3-A).
+ *   - FEAT_SHA512 (ARMv8.2-A): SHA512H, SHA512H2, SHA512SU0, SHA512SU1,
+ *     emitted unconditionally by M1-baseline macOS arm64 crypto runtimes
+ *     (Chrome BoringSSL, Node/Raycast native addons) and absent on A12Z.
  *
  * Compiled with -mgeneral-regs-only -Oz (no FP/SIMD register usage in EL1).
  */
@@ -121,6 +124,26 @@ static uint64_t frintn_bits(uint64_t bits, int is_f64, int is_64, uint32_t rm) {
     return (sign << sign_shift) | ((uint64_t)(uint32_t)(exp + bias) << mbits) | (shifted & mmask);
 }
 
+static inline uint64_t ror64(uint64_t x, unsigned n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+static inline uint64_t sha512_big_s0(uint64_t x) {
+    return ror64(x, 28u) ^ ror64(x, 34u) ^ ror64(x, 39u);
+}
+
+static inline uint64_t sha512_big_s1(uint64_t x) {
+    return ror64(x, 14u) ^ ror64(x, 18u) ^ ror64(x, 41u);
+}
+
+static inline uint64_t sha512_small_s0(uint64_t x) {
+    return ror64(x, 1u) ^ ror64(x, 8u) ^ (x >> 7u);
+}
+
+static inline uint64_t sha512_small_s1(uint64_t x) {
+    return ror64(x, 19u) ^ ror64(x, 61u) ^ (x >> 6u);
+}
+
 int emulate_arm64_ext_el0(void *state_ptr) {
     char *st = (char *)state_ptr;
     if (*(const uint32_t *)st != 0x15u) return 0; /* ARM_SAVED_STATE64 */
@@ -131,6 +154,51 @@ int emulate_arm64_ext_el0(void *state_ptr) {
     uint32_t w = 0;
     if (copyin(pc, &w, 4u) != 0) return 0;
 
+    uint32_t rn = (w >> 5) & 31u;
+    uint32_t rd = w & 31u;
+    volatile uint64_t *dst = (volatile uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
+    const volatile uint64_t *srcn = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
+
+    /* 1. FEAT_SHA512: SHA512H, SHA512H2, SHA512SU0, SHA512SU1 */
+    if ((w & 0xFFFFFC00u) == 0xCEC08000u) {
+        /* SHA512SU0 Vd.2D, Vn.2D */
+        uint64_t d0 = dst[0], d1 = dst[1];
+        uint64_t n0 = srcn[0];
+        dst[0] = d0 + sha512_small_s0(d1);
+        dst[1] = d1 + sha512_small_s0(n0);
+        goto advance_pc;
+    }
+    if ((w & 0xFFE0F000u) == 0xCE608000u) {
+        uint32_t op = (w >> 10) & 3u;
+        if (op <= 2u) {
+            uint32_t rm = (w >> 16) & 31u;
+            const volatile uint64_t *srcm = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rm * 16u);
+            uint64_t d0 = dst[0], d1 = dst[1];
+            uint64_t n0 = srcn[0], n1 = srcn[1];
+            uint64_t m0 = srcm[0], m1 = srcm[1];
+            if (op == 0u) {
+                /* SHA512H Qd, Qn, Vm.2D */
+                uint64_t out1 = sha512_big_s1(m1) + ((m1 & n0) ^ (~m1 & n1)) + d1;
+                uint64_t t = out1 + m0;
+                uint64_t out0 = sha512_big_s1(t) + ((t & m1) ^ (~t & n0)) + d0;
+                dst[0] = out0;
+                dst[1] = out1;
+            } else if (op == 1u) {
+                /* SHA512H2 Qd, Qn, Vm.2D */
+                uint64_t out1 = sha512_big_s0(m0) + ((m0 & n0) ^ (m0 & m1) ^ (n0 & m1)) + d1;
+                uint64_t out0 = sha512_big_s0(out1) + ((out1 & m0) ^ (out1 & m1) ^ (m0 & m1)) + d0;
+                dst[0] = out0;
+                dst[1] = out1;
+            } else {
+                /* SHA512SU1 Vd.2D, Vn.2D, Vm.2D */
+                dst[0] = d0 + m0 + sha512_small_s1(n0);
+                dst[1] = d1 + m1 + sha512_small_s1(n1);
+            }
+            goto advance_pc;
+        }
+    }
+
+    /* 2. FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X (scalar & AdvSIMD) */
     int is_scalar = ((w & 0xFFBE7C00u) == 0x1E284000u);
     int is_vec    = ((w & 0x9FBFEC00u) == 0x0E21E800u);
     if (!is_scalar && !is_vec) return 0;
@@ -138,12 +206,7 @@ int emulate_arm64_ext_el0(void *state_ptr) {
     uint32_t fpcr = *(const volatile uint32_t *)(st + 0x344u);
     uint32_t fpcr_rm = (fpcr >> 22) & 3u;
 
-    uint32_t rn = (w >> 5) & 31u;
-    uint32_t rd = w & 31u;
-    const volatile uint64_t *src = (const volatile uint64_t *)(st + 0x140u + (uint64_t)rn * 16u);
-    volatile uint64_t *dst = (volatile uint64_t *)(st + 0x140u + (uint64_t)rd * 16u);
-
-    uint64_t s0 = src[0], s1 = src[1];
+    uint64_t s0 = srcn[0], s1 = srcn[1];
     uint64_t d0 = 0ULL, d1 = 0ULL;
 
     if (is_scalar) {
@@ -178,12 +241,15 @@ int emulate_arm64_ext_el0(void *state_ptr) {
     dst[0] = d0;
     dst[1] = d1;
 
-    uint64_t new_pc = pc + 4u;
-    *(uint64_t *)(st + 0x108u) = new_pc;
-    uint64_t lr  = *(const uint64_t *)(st + 0xF8u);
-    uint64_t x16 = *(const uint64_t *)(st + 0x88u);
-    uint64_t x17 = *(const uint64_t *)(st + 0x90u);
-    ml_sign_thread_state(st, new_pc, (uint64_t)cpsr, lr, x16, x17);
+advance_pc:
+    {
+        uint64_t new_pc = pc + 4u;
+        *(uint64_t *)(st + 0x108u) = new_pc;
+        uint64_t lr  = *(const uint64_t *)(st + 0xF8u);
+        uint64_t x16 = *(const uint64_t *)(st + 0x88u);
+        uint64_t x17 = *(const uint64_t *)(st + 0x90u);
+        ml_sign_thread_state(st, new_pc, (uint64_t)cpsr, lr, x16, x17);
+    }
     return 1;
 }
 

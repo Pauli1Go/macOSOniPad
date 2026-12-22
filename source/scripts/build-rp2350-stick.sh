@@ -559,12 +559,9 @@ new_exp_ret = """    int ret = device_identify(&cpid, &pwnd);
         return -2;
     }
 
-    /* When a DFU device hot-appears while we were polling (button-DFU or live hot-plug),
-       let SecureROM + USB PHY settle for 1.5s before starting the DFU stage (mirrors upstream 2s boot settle). */
-    if (stick_hotplug_wait) {
-        stick_hotplug_wait = false;
-        sleep_ms(1500);
-    }
+    /* No post-device_identify sleep here: sleeping 1.5s after sending EP0 descriptors leaves the
+       iPad SecureROM USB session stale and hangs PIO-USB mid-exploit in solid Blue. */
+    stick_hotplug_wait = false;
 
     led_set_state(LED_STATE_RUNNING);"""
 assert old_exp_ret in esrc, "Could not match exploit_run device_identify check in exploit.c"

@@ -35,6 +35,16 @@ and writes the updated 20-byte cdhashes for TrustCache v2 merging:
          _tcc_service_singleton_for_CF_name (iPadOS-only HID TCC services) via a 20-byte cave
          in subcache .01 trailing padding, returning 0 (denied) instead of crashing inside
          _tcc_object_encode_to_dictionary.
+  8. IOKit.framework (subcache .01):
+       - _IOHIDCopyHIDParameterFromEventSystem / _IOHIDSetHIDParameterToEventSystem: when
+         io_connect_t handle == 0 (no legacy IOHIDSystem), bypass IOConnectGetService and route
+         directly to IOHIDEventSystemClientCopyProperty / SetProperty via caves in .01 padding.
+       - _IOHIDSetParameter / _IOHIDSetCFTypeParameter: when handle == 0, return KERN_SUCCESS
+         instead of failing in IOConnectSetCFProperty(0, ...). Restores NSEvent.doubleClickInterval,
+         trackpad/mouse double-click, and tracking/scroll speed slider persistence.
+  9. CoreBrightness.framework (subcache .15):
+       - -[KeyboardBacklight builtIn]: return 1 (YES) so Magic Keyboard backlight (IOAccessoryIDBusHIDDevice)
+         is exposed as built-in to System Settings -> Keyboard and Control Center.
 """
 
 from __future__ import annotations
@@ -66,6 +76,20 @@ def enc_b(src_va: int, dst_va: int) -> int:
     if not (-(1 << 25) <= delta < (1 << 25)) or (dst_va - src_va) % 4 != 0:
         raise ValueError(f"b target out of range: {src_va:#x} -> {dst_va:#x}")
     return 0x14000000 | (delta & 0x03FFFFFF)
+
+
+def enc_bl(src_va: int, dst_va: int) -> int:
+    delta = (dst_va - src_va) // 4
+    if not (-(1 << 25) <= delta < (1 << 25)) or (dst_va - src_va) % 4 != 0:
+        raise ValueError(f"bl target out of range: {src_va:#x} -> {dst_va:#x}")
+    return 0x94000000 | (delta & 0x03FFFFFF)
+
+
+def _decode_branch26_target(src_va: int, word: int) -> int:
+    imm26 = word & 0x03FFFFFF
+    if imm26 & (1 << 25):
+        imm26 -= 1 << 26
+    return src_va + imm26 * 4
 
 
 def enc_b_cond(cond: int, src_va: int, dst_va: int) -> int:
@@ -818,6 +842,155 @@ def patch_dsc_dir(
         mark_dirty(p_tcc, cave_fo, len(cave_words) * 4)
         patch_u32_va(tcc_site_va, orig_mov, enc_b(tcc_site_va, cave_va), "TCC null-service guard")
         print(f"  [OK] TCC null-service guard        @ {tcc_site_va:#x} -> cave {cave_va:#x} (epilogue {tcc_epilogue_va:#x})")
+
+        # 8. IOKit.framework: allow handle == 0 (no legacy IOHIDSystem) in IOHID parameter APIs
+        #    so NXClickTime / NSEvent.doubleClickInterval and Mouse/Trackpad tracking speed sliders
+        #    talk directly to hidd via IOHIDEventSystemClientCopyProperty / SetProperty.
+        iokit_img = "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
+        copy_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDCopyHIDParameterFromEventSystem", ipsw)
+        set_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDSetHIDParameterToEventSystem", ipsw)
+        setp_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDSetParameter", ipsw)
+        setcf_insns = _disasm_dsc_func(ref, iokit_img, "_IOHIDSetCFTypeParameter", ipsw)
+
+        def _find_ioconn_bypass(insns: list[tuple[int, str]], target_sym: str, fn_label: str) -> tuple[int, int, int]:
+            site_va = reg = prop_va = None
+            for i in range(1, len(insns)):
+                if re.match(r"bl\t_IOConnectGetService\b", insns[i][1]):
+                    m_mv = re.match(r"mov\tx0,\s*x(\d+)$", insns[i - 1][1])
+                    if m_mv:
+                        site_va = insns[i - 1][0]
+                        reg = int(m_mv.group(1))
+                        break
+            for i in range(1, len(insns)):
+                if re.match(rf"bl\t{re.escape(target_sym)}\b", insns[i][1]):
+                    for j in range(i - 1, max(-1, i - 5), -1):
+                        if re.match(r"mov\tx0,\s*x\d+$", insns[j][1]):
+                            prop_va = insns[j][0]
+                            break
+                    if prop_va is not None:
+                        break
+            if site_va is None or reg is None or prop_va is None:
+                raise LookupError(f"Could not locate IOConnectGetService / {target_sym} in {fn_label}")
+            return site_va, reg, prop_va
+
+        def _write_cave(p_file: Path, cave_va_addr: int, cave_fo_addr: int, words: list[int], label: str) -> None:
+            fh = get_fh(p_file)
+            fh.seek(cave_fo_addr)
+            cur_w = list(struct.unpack(f"<{len(words)}I", fh.read(len(words) * 4)))
+            if cur_w != words:
+                if any(w != 0 for w in cur_w):
+                    raise AssertionError(f"{label} cave @ {cave_va_addr:#x} in {p_file.name} is not zero-initialized")
+                fh.seek(cave_fo_addr)
+                fh.write(struct.pack(f"<{len(words)}I", *words))
+            mark_dirty(p_file, cave_fo_addr, len(words) * 4)
+
+        copy_site_va, copy_reg, copy_prop_va = _find_ioconn_bypass(
+            copy_insns, "_IOHIDEventSystemClientCopyProperty", "_IOHIDCopyHIDParameterFromEventSystem"
+        )
+        p_io, _ = _locate_va(subcaches, copy_site_va)
+        io_maps = next(maps for p, maps, _co, _cs in subcaches if p == p_io)
+        io_rx_a, io_rx_b, io_rx_fo = next((a, b, fo) for a, b, fo in io_maps if a <= copy_site_va < b)
+
+        cave_copy_va = io_rx_b - 0x60
+        cave_copy_fo = io_rx_fo + (cave_copy_va - io_rx_a)
+        orig_copy_mov = 0xAA0003E0 | (copy_reg << 16)  # mov x0, xR
+        _write_cave(
+            p_io,
+            cave_copy_va,
+            cave_copy_fo,
+            [
+                0x35000040 | copy_reg,                      # cbnz wR, +8
+                enc_b(cave_copy_va + 4, copy_prop_va),      # b    copy_prop_va
+                orig_copy_mov,                              # mov  x0, xR
+                enc_b(cave_copy_va + 12, copy_site_va + 4), # b    bl _IOConnectGetService
+            ],
+            "IOHIDCopyHIDParameter",
+        )
+        patch_u32_va(copy_site_va, orig_copy_mov, enc_b(copy_site_va, cave_copy_va), "_IOHIDCopyHIDParameterFromEventSystem")
+        print(f"  [OK] IOKit CopyHIDParameter        @ {copy_site_va:#x} -> cave {cave_copy_va:#x} (handle=0 -> {copy_prop_va:#x})")
+
+        set_site_va, set_reg, set_prop_va = _find_ioconn_bypass(
+            set_insns, "_IOHIDEventSystemClientSetProperty", "_IOHIDSetHIDParameterToEventSystem"
+        )
+        cave_set_va = io_rx_b - 0x70
+        cave_set_fo = io_rx_fo + (cave_set_va - io_rx_a)
+        orig_set_mov = 0xAA0003E0 | (set_reg << 16)
+        _write_cave(
+            p_io,
+            cave_set_va,
+            cave_set_fo,
+            [
+                0x35000040 | set_reg,                     # cbnz wR, +8
+                enc_b(cave_set_va + 4, set_prop_va),      # b    set_prop_va
+                orig_set_mov,                             # mov  x0, xR
+                enc_b(cave_set_va + 12, set_site_va + 4), # b    bl _IOConnectGetService
+            ],
+            "IOHIDSetHIDParameter",
+        )
+        patch_u32_va(set_site_va, orig_set_mov, enc_b(set_site_va, cave_set_va), "_IOHIDSetHIDParameterToEventSystem")
+        print(f"  [OK] IOKit SetHIDParameter         @ {set_site_va:#x} -> cave {cave_set_va:#x} (handle=0 -> {set_prop_va:#x})")
+
+        setp_bl_va = next((va for va, t in setp_insns if re.match(r"bl\t_IOConnectSetCFProperty\b", t)), None)
+        setcf_b_va = next((va for va, t in setcf_insns if re.match(r"b\t_IOConnectSetCFProperty\b", t)), None)
+        if setp_bl_va is None or setcf_b_va is None:
+            raise LookupError("Could not locate _IOConnectSetCFProperty calls in _IOHIDSetParameter / _IOHIDSetCFTypeParameter")
+        cave_setprop_va = io_rx_b - 0x80
+        cave_setprop_fo = io_rx_fo + (cave_setprop_va - io_rx_a)
+        p_sp, fo_sp = _locate_va(subcaches, setp_bl_va)
+        p_scf, fo_scf = _locate_va(subcaches, setcf_b_va)
+        fh_io = get_fh(p_sp)
+        fh_io.seek(fo_sp)
+        cur_sp = struct.unpack("<I", fh_io.read(4))[0]
+        fh_io.seek(fo_scf)
+        cur_scf = struct.unpack("<I", fh_io.read(4))[0]
+        want_sp = enc_bl(setp_bl_va, cave_setprop_va)
+        want_scf = enc_b(setcf_b_va, cave_setprop_va)
+        if cur_sp == want_sp and cur_scf == want_scf:
+            fh_io.seek(cave_setprop_fo + 8)
+            ioconn_setprop_va = _decode_branch26_target(cave_setprop_va + 8, struct.unpack("<I", fh_io.read(4))[0])
+        else:
+            if (cur_sp & 0xFC000000) != 0x94000000 or (cur_scf & 0xFC000000) != 0x14000000:
+                raise AssertionError(f"Unexpected _IOConnectSetCFProperty insns: {cur_sp:#010x} / {cur_scf:#010x}")
+            ioconn_setprop_va = _decode_branch26_target(setp_bl_va, cur_sp)
+            if _decode_branch26_target(setcf_b_va, cur_scf) != ioconn_setprop_va:
+                raise AssertionError("Mismatched _IOConnectSetCFProperty target VAs")
+        _write_cave(
+            p_io,
+            cave_setprop_va,
+            cave_setprop_fo,
+            [
+                0x35000040,                                    # cbnz w0, +8
+                0xD65F03C0,                                    # ret  (w0==0 -> KERN_SUCCESS)
+                enc_b(cave_setprop_va + 8, ioconn_setprop_va), # b    _IOConnectSetCFProperty
+            ],
+            "IOConnectSetCFProperty null-handle",
+        )
+        patch_u32_va(setp_bl_va, enc_bl(setp_bl_va, ioconn_setprop_va), want_sp, "_IOHIDSetParameter")
+        patch_u32_va(setcf_b_va, enc_b(setcf_b_va, ioconn_setprop_va), want_scf, "_IOHIDSetCFTypeParameter")
+        print(f"  [OK] IOKit SetParameter null-guard @ {setp_bl_va:#x} & {setcf_b_va:#x} -> cave {cave_setprop_va:#x}")
+
+        # 9. CoreBrightness.framework (subcache .15): -[KeyboardBacklight builtIn] -> return 1 (YES)
+        #    Magic Keyboard backlight (IOAccessoryIDBusHIDDevice 0x5ac:0x26e) lacks the Mac-only
+        #    "Built-In" IORegistry property, hiding Keyboard Backlight in System Settings -> Keyboard.
+        kb_insns = _disasm_dsc_func(
+            ref,
+            "/System/Library/PrivateFrameworks/CoreBrightness.framework/Versions/A/CoreBrightness",
+            "-[KeyboardBacklight builtIn]",
+            ipsw,
+        )
+        kb_va = kb_insns[0][0]
+        p_kb, foff_kb = _locate_va(subcaches, kb_va)
+        f_kb = get_fh(p_kb)
+        f_kb.seek(foff_kb)
+        kb_w0, kb_w1 = struct.unpack("<II", f_kb.read(8))
+        kb_new = (0x52800020, 0xD65F03C0)  # mov w0, #1; ret
+        if (kb_w0, kb_w1) != kb_new:
+            if (kb_w0 & 0x9F000000) != 0x90000000 or (kb_w1 & 0xFFC00000) != 0xB9800000:
+                raise AssertionError(f"-[KeyboardBacklight builtIn] @ {kb_va:#x}: unexpected {kb_w0:#010x} {kb_w1:#010x}")
+            f_kb.seek(foff_kb)
+            f_kb.write(struct.pack("<II", *kb_new))
+        mark_dirty(p_kb, foff_kb, 8)
+        print(f"  [OK] CoreBrightness KB builtIn=1   @ {kb_va:#x} ({p_kb.name})")
     finally:
         for fh in handles.values():
             fh.close()

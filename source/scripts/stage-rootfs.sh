@@ -296,10 +296,11 @@ if [ ! -f "$DSC_DIR/dyld_shared_cache_arm64e" ]; then
     "$IPSW" extract --dyld --dyld-arch arm64e "$MAC_IPSW" -o "$SCRATCH_DIR/dsc_mac_${MB}"
 fi
 if [ "$MINIMAL_TEST" -eq 1 ]; then
-    echo "  [--minimal-test] Copying subcaches .01 & .05 to exercise tools/patch_dsc.py end-to-end..."
+    echo "  [--minimal-test] Copying subcaches .01, .05, & .15 to exercise tools/patch_dsc.py end-to-end..."
     cp "$DSC_DIR/dyld_shared_cache_arm64e" "$TARGET_DYLD/dyld_shared_cache_arm64e"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.01" "$TARGET_DYLD/dyld_shared_cache_arm64e.01"
     cp "$DSC_DIR/dyld_shared_cache_arm64e.05" "$TARGET_DYLD/dyld_shared_cache_arm64e.05"
+    cp "$DSC_DIR/dyld_shared_cache_arm64e.15" "$TARGET_DYLD/dyld_shared_cache_arm64e.15"
 else
     for f in "$DSC_DIR"/dyld_shared_cache_arm64e*; do
         base="$(basename "$f")"
@@ -779,6 +780,13 @@ if [ -d "$IPAD_MNT/System/Library/Audio/Tunings" ]; then
         fi
     done
 fi
+# Native macOS Sandbox.kext blocks coreaudiod from reading /Library/Audio/Tunings (referenced by
+# iPadOS J417 VAD propstrips); permit it in com.apple.audio.coreaudiod.sb so MacAudio speakers/mic work.
+COREAUDIOD_SB="$TARGET/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb"
+if [ -f "$COREAUDIOD_SB" ] && ! grep -q '/Library/Audio/Tunings' "$COREAUDIOD_SB"; then
+    sed -i '' 's|(subpath "/Library/Audio/Plug-Ins/HAL")|(subpath "/Library/Audio/Plug-Ins/HAL")\
+	(subpath "/Library/Audio/Tunings")|' "$COREAUDIOD_SB"
+fi
 
 # Expose Cryptex1 OS /usr/lib/*.dylib and missing framework binaries/metallibs
 # (e.g. libLaunchServicesSupport.dylib needed by loginwindow, PlugInKitDaemon needed by pkd,
@@ -1249,8 +1257,8 @@ PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist"
 
-# Stage Magic Mouse acceleration workaround (iPadOS IOHIDFamily omits IOHIDSystem, so
-# WindowServer leaves HIDMouseAcceleration/HIDMouseScrollAcceleration NULL at boot)
+# Stage HID parameter defaults (iPadOS IOHIDFamily omits legacy IOHIDSystem, so
+# WindowServer leaves HIDMouseAcceleration, HIDMouseScrollAcceleration, and HIDClickTime NULL at boot)
 cat > "$BTM_LD_DIR/com.macosonipad.hid-accel.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1262,7 +1270,7 @@ cat > "$BTM_LD_DIR/com.macosonipad.hid-accel.plist" <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>i=0; while [ "$i" -lt 120 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/bin/hidutil property --set '{"HIDMouseAcceleration":45056,"HIDMouseScrollAcceleration":20480}' &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; i=$((i+1)); sleep 0.5; done; exit 0</string>
+        <string>i=0; while [ "$i" -lt 120 ]; do if pgrep -q -x WindowServer &amp;&amp; /usr/bin/hidutil property --set '{"HIDMouseAcceleration":45056,"HIDMouseScrollAcceleration":20480,"HIDClickTime":500000000}' &gt;/dev/null 2&gt;&amp;1; then exit 0; fi; i=$((i+1)); sleep 0.5; done; exit 0</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1501,7 +1509,18 @@ PLIST
 fi
 
 # Strip any stray AppleDouble (._*) files that can trigger -67014 unsealed bundle code-signing errors
+find "$TARGET" -maxdepth 1 -name '._*' -delete 2>/dev/null || true
 find "$TARGET/System" "$TARGET/Library" "$TARGET/Applications" "$TARGET/usr" -name '._*' -delete 2>/dev/null || true
+
+# Match stock macOS UF_HIDDEN flags so Finder hides UNIX root directories and
+# avoids duplicate Safari.app / System Information.app aliases in /Applications.
+for _hp in \
+    ".vol" "Volumes" "bin" "cores" "dev" "etc" "home" "opt" "pkg" "private" "sbin" "tmp" "usr" "var" \
+    "Applications/Safari.app" "Applications/Utilities/System Information.app"; do
+    if [ -e "$TARGET/$_hp" ] || [ -L "$TARGET/$_hp" ]; then
+        chflags -h hidden "$TARGET/$_hp" 2>/dev/null || true
+    fi
+done
 
 echo "[9/9] Verifying staged artifacts on $TARGET (zero DYLD_INSERT_LIBRARIES)..."
 for check in \
@@ -1518,6 +1537,8 @@ for check in \
     "$TARGET/System/Library/dyld/dyld_shared_cache_arm64e" \
     "$TARGET/System/Library/dyld/dyld_shared_cache_arm64e.01" \
     "$TARGET/System/Library/dyld/dyld_shared_cache_arm64e.05" \
+    "$TARGET/System/Library/dyld/dyld_shared_cache_arm64e.15" \
+    "$TARGET/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb" \
     "$TARGET/Applications/iPadKeyboard.app/Contents/MacOS/iPadKeyboard" \
     "$TARGET/Applications/iPadKeyboard.app/Contents/Resources/KBLayouts_iPad.dat" \
     "$TARGET/Library/LaunchAgents/com.macosonipad.ipadkeyboard.plist" \
@@ -1531,6 +1552,10 @@ for check in \
     "$TARGET/private/var/run"; do
     [ -e "$check" ] || { echo "VERIFY FAILED: missing $check" >&2; exit 1; }
 done
+if ! grep -q '/Library/Audio/Tunings' "$TARGET/System/Library/Sandbox/Profiles/com.apple.audio.coreaudiod.sb"; then
+    echo "VERIFY FAILED: com.apple.audio.coreaudiod.sb missing /Library/Audio/Tunings sandbox rule!" >&2
+    exit 1
+fi
 if [ -e "$TARGET/usr/local/lib/libmacos_compat.dylib" ] || [ -e "$TARGET/sbin/launchd.real" ]; then
     echo "VERIFY FAILED: legacy DYLD_INSERT_LIBRARIES / launchd_wrapper artifact still present!" >&2
     exit 1

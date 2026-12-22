@@ -275,6 +275,18 @@ cp "$APFS_BOOT_UTIL_NEW" "$ABU_DST"
 chown 0:0 "$ABU_DST"
 chmod 0755 "$ABU_DST"
 
+# Preserve stock macOS UF_HIDDEN flags on UNIX root directories and Data-volume app symlinks
+for _hp in ".vol" "Volumes" "bin" "cores" "etc" "home" "opt" "pkg" "private" "sbin" "tmp" "usr" "var"; do
+    if [ -e "$SYS_MNT/$_hp" ] || [ -L "$SYS_MNT/$_hp" ]; then
+        chflags -h hidden "$SYS_MNT/$_hp" 2>/dev/null || true
+    fi
+done
+for _hp in "Volumes" "cores" "opt" "pkg" "private" "Applications/Safari.app" "Applications/Utilities/System Information.app"; do
+    if [ -e "$DATA_MNT/$_hp" ] || [ -L "$DATA_MNT/$_hp" ]; then
+        chflags -h hidden "$DATA_MNT/$_hp" 2>/dev/null || true
+    fi
+done
+
 echo "[6/6] Syncing and verifying split layout..."
 sync
 ls -ld "$SYS_MNT/Users" "$SYS_MNT/private" "$SYS_MNT/System/Volumes/Data" "$DATA_MNT/Users/admin" "$PREBOOT_MNT/Cryptexes/App"

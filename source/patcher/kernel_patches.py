@@ -320,6 +320,410 @@ def patch_ppl_allow_map_jit(fk: FilesetKernel) -> None:
     if not patched_ent:
         raise LookupError(f"Could not find tbnz after allow-jit check in pmap_set_jit_entitled @ {ent_jit[0]:#x}")
 
+    # 3. pmap_cs_associate_internal_options: allow multiple MAP_JIT regions per pmap
+    #    (macOS allows unlimited MAP_JIT mappings for V8 CodeRange, Electron, and Rosetta 2;
+    #    iPadOS PPL stores a single [jit_start, jit_end] pair and fails any 2nd region).
+    patched_multi = False
+    for off in range(0x10, 0x80, 4):
+        va = assoc_jit[0] + off
+        if (
+            fk.read_u32(va) == 0xF9405688  # ldr x8, [x20, #0xa8]
+            and (fk.read_u32(va + 4) & 0xFF00001F) == 0xB4000008  # cbz x8, set_first
+            and fk.read_u32(va + 8) == 0x8B1502C9  # add x9, x22, x21
+            and fk.read_u32(va + 12) == 0xEB09011F  # cmp x8, x9
+            and (fk.read_u32(va + 16) & 0xFF00001F) == 0x54000001  # b.ne fail
+            and fk.read_u32(va + 20) == 0xF9405288  # ldr x8, [x20, #0xa0]
+            and fk.read_u32(va + 24) == 0xEB15011F  # cmp x8, x21
+            and (fk.read_u32(va + 28) & 0xFF00001F) == 0x54000001  # b.ne fail
+        ):
+            fk.patch_u32(
+                "ppl.pmap_cs_associate_multi_jit_end",
+                va + 16,
+                NOP,
+                expected_insn=fk.read_u32(va + 16),
+                note="Allow multiple MAP_JIT regions in PPL pmap_cs_associate_internal_options (end check)",
+            )
+            fk.patch_u32(
+                "ppl.pmap_cs_associate_multi_jit_start",
+                va + 28,
+                NOP,
+                expected_insn=fk.read_u32(va + 28),
+                note="Allow multiple MAP_JIT regions in PPL pmap_cs_associate_internal_options (start check)",
+            )
+            patched_multi = True
+            break
+    if not patched_multi:
+        raise LookupError(f"Could not find single-JIT-region check in pmap_cs_associate after {assoc_jit[0]:#x}")
+
+    # 4. pmap_enter_options: bypass the 3 `pmap->pmap_cs_allow_invalid` ([x21, #0xc2])
+    #    tbz guards targeting `mov w0, #0x32` (KERN_CODESIGN_ERROR) so multi-region MAP_JIT
+    #    RWX pages outside [jit_start, jit_end] and anonymous unsigned RX/RWX pages (LuaJIT/IINA,
+    #    libffi/GIMP, V8/Electron, Rosetta 2) succeed under cs_enforcement_disable=1 like macOS.
+    fail32_sites: list[int] = []
+    for off in range(0, ppl_seg.filesize, 4):
+        va = ppl_seg.vmaddr + off
+        if fk.read_u32(va) == 0x52800640:  # mov w0, #0x32
+            fail32_sites.append(va)
+    if len(fail32_sites) != 1:
+        raise LookupError(f"Expected 1 PPL mov w0, #0x32 site, got {len(fail32_sites)}")
+    fail32 = fail32_sites[0]
+    tbz_sites: list[tuple[int, int]] = []
+    for va in range(fail32 - 0x200, fail32 + 0x400, 4):
+        w = fk.read_u32(va)
+        if (w & 0xFFF80000) == 0x36000000:  # tbz wR, #0, disp
+            disp = (w >> 5) & 0x3FFF
+            if disp & (1 << 13):
+                disp -= 1 << 14
+            if va + (disp << 2) == fail32:
+                tbz_sites.append((va, w))
+    if len(tbz_sites) != 3:
+        raise LookupError(f"Expected 3 pmap_cs_allow_invalid tbz->0x32 sites around {fail32:#x}, got {len(tbz_sites)}")
+    for idx, (va, w) in enumerate(tbz_sites):
+        fk.patch_u32(
+            f"ppl.pmap_enter_allow_unsigned_exec_{idx}",
+            va,
+            NOP,
+            expected_insn=w,
+            note="Allow multi-region MAP_JIT RWX & unsigned anonymous exec pages in PPL pmap_enter_options",
+        )
+
+    # 5. pmap_cs_associate_internal_options: allow sub-file mach_vm_remap() of code-signed slices
+    #    (V8 EmbeddedBuiltins remapped into the middle of CodeRange in Electron/VS Code/Discord/
+    #    Obsidian/Notion/Slack/Claude/ChatGPT, and libffi static closure trampolines in GIMP/Python).
+    #    Three iOS-only restrictions in pmap_cs_associate_internal_options reject or panic on these:
+    #      (a) JIT overlap check (`ldr x9, [x20, #0xa8]; cbz x9, skip`): panics if a signed slice
+    #          overlaps [pmap->jit_start, pmap->jit_end].
+    #      (b) trust_level >= 8 full-file check (`cmp w9, #8; b.lo skip; mov w26, #4; cbnz x24, fail`):
+    #          rejects any partial-file remap (cs_offset != 0 or size != codeLimit64) on TrustCache /
+    #          allow_untrusted (trust 8/10) binaries, causing vm_map_entry_cs_associate to strip X!
+    #      (c) main-binary trust_level >= 8 exact-match check (`cmp w10, #8; b.lo multi_seg`):
+    #          panics if a trust >= 8 main binary (e.g. node) remaps a slice of itself via mach_vm_remap.
+    patched_jit_ovl = False
+    patched_subfile = False
+    patched_main_remap = False
+    for off in range(0x80, 0x300, 4):
+        va = assoc_anchor + off
+        w0, w1 = fk.read_u32(va), fk.read_u32(va + 4)
+        # (a) ldr x9, [x20, #0xa8] (0xf9405689); cbz x9, skip (0xb4xxxx09)
+        if not patched_jit_ovl and w0 == 0xF9405689 and (w1 & 0xFF00001F) == 0xB4000009:
+            disp = (w1 >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            skip_va = (va + 4) + (disp << 2)
+            fk.patch_u32(
+                "ppl.pmap_cs_associate_allow_jit_overlap",
+                va + 4,
+                fk.encode_b(va + 4, skip_va),
+                expected_insn=w1,
+                note="Allow remapping code-signed slices (V8 EmbeddedBuiltins) inside [jit_start, jit_end]",
+            )
+            patched_jit_ovl = True
+        # (b) cmp w9, #8 (0x7100213f); b.lo skip (0x54xxxx03); mov w26, #4 (0x5280009a); cbnz x24, fail (0xb5xxxx18)
+        if (
+            not patched_subfile
+            and w0 == 0x7100213F
+            and (w1 & 0xFF00001F) == 0x54000003
+            and fk.read_u32(va + 8) == 0x5280009A
+            and (fk.read_u32(va + 12) & 0xFF00001F) == 0xB5000018
+        ):
+            disp = (w1 >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            skip_va = (va + 4) + (disp << 2)
+            fk.patch_u32(
+                "ppl.pmap_cs_associate_allow_subfile_remap",
+                va + 4,
+                fk.encode_b(va + 4, skip_va),
+                expected_insn=w1,
+                note="Allow sub-file mach_vm_remap (cs_offset != 0) for trust>=8 binaries (V8 EmbeddedBuiltins & libffi)",
+            )
+            patched_subfile = True
+        # (c) main-binary trust >= 8 exact-match check: preserve the idempotent duplicate fast-path
+        #     (start/size/offset == main_binary -> return 0), and redirect ONLY the 3 mismatch-panic
+        #     `b.ne panic` branches (`+0x14`, `+0x20`, `+0x2c`) to the existing multi-segment handler
+        #     (`0x...408` target of `b.lo`) so `node` can remap slices of itself via mach_vm_remap.
+        if (
+            not patched_main_remap
+            and w0 == 0xB942450A  # ldr w10, [x8, #0x244]
+            and w1 == 0x7100215F  # cmp w10, #8
+            and (fk.read_u32(va + 8) & 0xFF00001F) == 0x54000003  # b.lo multi_seg
+            and (fk.read_u32(va + 0x14) & 0xFF00001F) == 0x54000001  # b.ne panic (start)
+            and (fk.read_u32(va + 0x20) & 0xFF00001F) == 0x54000001  # b.ne panic (size)
+            and (fk.read_u32(va + 0x2C) & 0xFF00001F) == 0x54000001  # b.ne panic (offset)
+        ):
+            w_blo = fk.read_u32(va + 8)
+            disp = (w_blo >> 5) & 0x7FFFF
+            if disp & (1 << 18):
+                disp -= 1 << 19
+            multi_seg_va = (va + 8) + (disp << 2)
+            for tag, br_off in (("start", 0x14), ("size", 0x20), ("offset", 0x2C)):
+                br_va = va + br_off
+                orig_bne = fk.read_u32(br_va)
+                rel = (multi_seg_va - br_va) >> 2
+                new_bne = 0x54000001 | ((rel & 0x7FFFF) << 5)
+                fk.patch_u32(
+                    f"ppl.pmap_cs_associate_allow_main_remap_{tag}",
+                    br_va,
+                    new_bne,
+                    expected_insn=orig_bne,
+                    note=f"Redirect main-binary {tag} mismatch panic -> multi-segment handler {multi_seg_va:#x}",
+                )
+            patched_main_remap = True
+    if not (patched_jit_ovl and patched_subfile and patched_main_remap):
+        raise LookupError(
+            f"Missing pmap_cs_associate remap hooks after {assoc_anchor:#x}: "
+            f"jit_ovl={patched_jit_ovl} subfile={patched_subfile} main_remap={patched_main_remap}"
+        )
+
+
+def patch_vm_map_macos_jit(fk: FilesetKernel) -> None:
+    """Match macOS MAP_JIT & RWX semantics in vm_map_enter (fixes Electron/V8/Node, IINA, GIMP, Rosetta 2).
+
+    iPadOS vm_map_enter enforces three iOS-only restrictions that break macOS JIT runtimes:
+      1. Strips VM_PROT_EXECUTE from non-MAP_JIT RWX mappings (breaks libffi/LuaJIT).
+      2. Rejects MAP_JIT unless cur_prot == PROT_READ|PROT_WRITE|PROT_EXEC (returns EACCES on
+         PROT_NONE|MAP_JIT, breaking V8 CodeRange reservations in VS Code/Slack/Notion/Obsidian/Discord/Raycast).
+      3. Permanently latches `map->jit_entry_exists` (`[x0, #0xf8] |= 0x40`), returning EINVAL on any
+         second MAP_JIT mapping even after munmap (breaks V8, Node, and Rosetta 2).
+    """
+    seg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+
+    def _scan(words: list[tuple[int, int]]) -> list[int]:
+        out: list[int] = []
+        n = len(words)
+        for off in range(0, seg.filesize - 4 * n, 4):
+            va = seg.vmaddr + off
+            if all((fk.read_u32(va + 4 * i) & m) == v for i, (m, v) in enumerate(words)):
+                out.append(va)
+        return out
+
+    # 1. Preserve VM_PROT_EXECUTE on non-MAP_JIT RWX mappings (`and w28, w28, #0xfffffffb` -> NOP)
+    rwx_hits = _scan([
+        (0xFFFFFFFF, 0x528000C8),  # mov w8, #6
+        (0xFFFFFFFF, 0x6A3C011F),  # bics wzr, w8, w28
+        (0xFF00001F, 0x54000001),  # b.ne
+        (0xFFF8001F, 0xB7300015),  # tbnz x21, #0x26
+    ])
+    if len(rwx_hits) != 1:
+        raise LookupError(f"Expected 1 vm_map_enter RWX strip site, got {len(rwx_hits)}")
+    patched_rwx = False
+    for off in range(0x10, 0x60, 4):
+        va = rwx_hits[0] + off
+        if fk.read_u32(va) == 0x121D7B9C:  # and w28, w28, #0xfffffffb
+            fk.patch_u32(
+                "vm.map_enter_preserve_rwx",
+                va,
+                NOP,
+                expected_insn=0x121D7B9C,
+                note="Do not strip VM_PROT_EXECUTE from non-MAP_JIT RWX mappings (macOS parity)",
+            )
+            patched_rwx = True
+            break
+    if not patched_rwx:
+        raise LookupError(f"Could not find `and w28, w28, #~4` after {rwx_hits[0]:#x}")
+
+    # 2. Permit MAP_JIT with PROT_NONE / any prot (`tbnz w9, #0, skip` -> unconditional `b skip`)
+    prot_hits = _scan([
+        (0xFFFFFFFF, 0x52800E09),  # mov w9, #0x70
+        (0xFFFFFFFF, 0x6A28013F),  # bics wzr, w9, w8
+        (0xFFFFFFFF, 0x52000289),  # eor w9, w20, #1
+        (0xFFFFFFFF, 0x1A9F1529),  # csinc w9, w9, wzr, ne
+        (0xFFF8001F, 0x37000009),  # tbnz w9, #0, skip
+    ])
+    if len(prot_hits) != 1:
+        raise LookupError(f"Expected 1 vm_map MAP_JIT prot==7 check, got {len(prot_hits)}")
+    tbnz_va = prot_hits[0] + 16
+    w_tbnz = fk.read_u32(tbnz_va)
+    disp = (w_tbnz >> 5) & 0x3FFF
+    if disp & (1 << 13):
+        disp -= 1 << 14
+    skip_va = tbnz_va + (disp << 2)
+    fk.patch_u32(
+        "vm.map_jit_allow_any_prot",
+        tbnz_va,
+        fk.encode_b(tbnz_va, skip_va),
+        expected_insn=w_tbnz,
+        note="Allow MAP_JIT with PROT_NONE/partial prot (fixes V8 CodeRange EACCES in Electron/Node/Rosetta)",
+    )
+
+    # 3. Never permanently latch map->jit_entry_exists (`orr w9, w9, #0x40` -> NOP)
+    latch_hits = _scan([
+        (0xFFFFFFFF, 0xB940F809),  # ldr w9, [x0, #0xf8]
+        (0xFFFFFFFF, 0x321A0129),  # orr w9, w9, #0x40
+        (0xFFFFFFFF, 0xB900F809),  # str w9, [x0, #0xf8]
+    ])
+    if len(latch_hits) != 1:
+        raise LookupError(f"Expected 1 map->jit_entry_exists latch site, got {len(latch_hits)}")
+    fk.patch_u32(
+        "vm.map_jit_allow_multiple",
+        latch_hits[0] + 4,
+        NOP,
+        expected_insn=0x321A0129,
+        note="Allow multiple MAP_JIT regions per process like macOS (do not latch map->jit_entry_exists)",
+    )
+
+    # 4. Preserve VM_PROT_EXECUTE in vm_map_protect callback (`and w20, w20, #0xfffffffb` -> NOP)
+    #    Symmetric twin of #1 for mprotect(RWX) on non-MAP_JIT mappings under cs_enforcement_disable=1.
+    prot_rwx_hits = _scan([
+        (0xFFFFFFFF, 0x120E0108),  # and w8, w8, #0x40000 (used_for_jit)
+        (0xFFFFFFFF, 0x528000C9),  # mov w9, #6 (W|X)
+        (0xFFFFFFFF, 0x0A340129),  # bic w9, w9, w20
+        (0xFFFFFFFF, 0x7100013F),  # cmp w9, #0
+        (0xFFFFFFFF, 0x7A400900),  # ccmp w8, #0, #0, eq
+    ])
+    if len(prot_rwx_hits) != 1:
+        raise LookupError(f"Expected 1 vm_map_protect RWX strip site, got {len(prot_rwx_hits)}")
+    patched_prot_rwx = False
+    for off in range(0x14, 0x50, 4):
+        va = prot_rwx_hits[0] + off
+        if fk.read_u32(va) == 0x121D7A94:  # and w20, w20, #0xfffffffb
+            fk.patch_u32(
+                "vm.map_protect_preserve_rwx",
+                va,
+                NOP,
+                expected_insn=0x121D7A94,
+                note="Do not strip VM_PROT_EXECUTE in vm_map_protect (macOS parity)",
+            )
+            patched_prot_rwx = True
+            break
+    if not patched_prot_rwx:
+        raise LookupError(f"Could not find `and w20, w20, #~4` after {prot_rwx_hits[0]:#x}")
+
+    # 5. csm_associate_debug_region: return KERN_NOT_SUPPORTED (0x2e) like macOS when CSM is non-enforcing.
+    #    On iPadOS, mprotect(NONE->RWX) on MAP_JIT (V8 CodeRange in VS Code/Electron/Node) and
+    #    mprotect(RW->RX) on anonymous pages (LuaJIT/IINA, libffi/GIMP) enter vm_map_entry_cs_associate
+    #    with vmkf_remap_prot_copy=true -> csm_associate_debug_region(). Without com.apple.private.cs.debugger
+    #    it returns KERN_DENIED (0x35), causing vm_map_entry_cs_associate to strip VM_PROT_ALLEXEC from both
+    #    cur_protection and max_protection (`& ~0x440`) and kill the process with CODESIGNING: Invalid Page.
+    #    Returning KERN_NOT_SUPPORTED (0x2e) matches macOS: sets vme_xnu_user_debug=1, leaves vme_permanent=0,
+    #    and preserves VM_PROT_EXECUTE so vm_fault + PPL allow execution cleanly.
+    dbg_str = fk.find_cstring(b"com.apple.private.cs.debugger\x00", "com.apple.kernel")
+    dbg_xrefs = [
+        x for x in fk.find_adrp_add_xrefs(dbg_str, "com.apple.kernel")
+        if any(fk.read_u32(x + d) == 0x92800021 for d in range(8, 0x70, 4))  # mov x1, #-2 (PMAP_CS_ASSOCIATE_DEBUG)
+    ]
+    if len(dbg_xrefs) != 1:
+        raise LookupError(f"Expected 1 csm_associate_debug_region xref, got {len(dbg_xrefs)}")
+    dbg_fn_va: int | None = None
+    for off in range(4, 0x80, 4):
+        va = dbg_xrefs[0] - off
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            dbg_fn_va = va
+            break
+    if dbg_fn_va is None:
+        raise LookupError(f"Could not find pacibsp prologue of csm_associate_debug_region before {dbg_xrefs[0]:#x}")
+    fk.patch_u32(
+        "vm.csm_associate_debug_ret_unsupported_0",
+        dbg_fn_va,
+        0x528005C0,  # mov w0, #0x2e (KERN_NOT_SUPPORTED)
+        expected_insn=0xD503237F,
+        note="csm_associate_debug_region: return KERN_NOT_SUPPORTED (0x2e) like macOS (fixes V8/LuaJIT/libffi mprotect exec)",
+    )
+    fk.patch_u32(
+        "vm.csm_associate_debug_ret_unsupported_1",
+        dbg_fn_va + 4,
+        RET,
+        note="csm_associate_debug_region: ret",
+    )
+
+    # 6. pmap_cs_check_pte_exclusivity: allow same-pmap MAP_JIT/unsigned page re-faults
+    #    (e.g. write fault -> exec fault on V8/Node MAP_JIT pages) without requiring
+    #    pmap_cs_allow_modified_code_pages or com.apple.private.cs.debugger (cross-pmap stays enforced).
+    #    Anchored by the 2nd com.apple.private.cs.debugger xref in com.apple.kernel (not csm_associate_debug).
+    excl_xrefs = [x for x in fk.find_adrp_add_xrefs(dbg_str, "com.apple.kernel") if x != dbg_xrefs[0]]
+    if len(excl_xrefs) != 1:
+        raise LookupError(f"Expected 1 pmap_cs_check_pte_exclusivity debugger xref, got {len(excl_xrefs)}")
+    excl_anchor = excl_xrefs[0]
+    # Walk back for:
+    #   (a) `ldaprb w8, [x8]; tbnz w8, #0, same_pmap_check; mov w0, #0x32` (-0x60..-0x40)
+    #   (b) `ldrb w8, [x19, #0xc2]; tst w8, #1; mov w8, #0x32; csel w0, wzr, w8, ne` (-0x20..-0x08)
+    #   (c) `ldrb w8, [x19, #0xc2]; tbnz w8, #0, ret_ok` (-0x08..-0x04)
+    p_mod, p_csel, p_same = False, False, False
+    for off in range(4, 0x70, 4):
+        va = excl_anchor - off
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if not p_mod and w0 == 0x38BFC108 and (w1 & 0xFFF8001F) == 0x37000008 and w2 == 0x52800640:
+            disp = (w1 >> 5) & 0x3FFF
+            if disp & (1 << 13):
+                disp -= 1 << 14
+            tgt = (va + 4) + (disp << 2)
+            fk.patch_u32(
+                "vm.pmap_cs_excl_allow_same_pmap_0",
+                va + 4,
+                fk.encode_b(va + 4, tgt),
+                expected_insn=w1,
+                note="pmap_cs_check_pte_exclusivity: proceed to same-pmap check without cs_allow_modified_code_pages",
+            )
+            p_mod = True
+        if not p_csel and w0 == 0x39430A68 and w1 == 0x7200011F and w2 == 0x52800648 and fk.read_u32(va + 12) == 0x1A8813E0:
+            fk.patch_u32(
+                "vm.pmap_cs_excl_allow_same_pmap_1",
+                va + 12,
+                MOV_W0_0,
+                expected_insn=0x1A8813E0,
+                note="pmap_cs_check_pte_exclusivity: return 0 without pmap_cs_allow_invalid on writable PTE",
+            )
+            p_csel = True
+        if not p_same and w0 == 0x39430A68 and (w1 & 0xFFF8001F) == 0x37000008:
+            disp = (w1 >> 5) & 0x3FFF
+            if disp & (1 << 13):
+                disp -= 1 << 14
+            tgt = (va + 4) + (disp << 2)
+            if fk.read_u32(tgt) == MOV_W0_0:
+                fk.patch_u32(
+                    "vm.pmap_cs_excl_allow_same_pmap_2",
+                    va + 4,
+                    fk.encode_b(va + 4, tgt),
+                    expected_insn=w1,
+                    note="pmap_cs_check_pte_exclusivity: allow same-pmap MAP_JIT/unsigned re-fault (fixes Node/V8)",
+                )
+                p_same = True
+    if not (p_mod and p_csel and p_same):
+        raise LookupError(
+            f"Missing pmap_cs_check_pte_exclusivity hooks before {excl_anchor:#x}: "
+            f"mod={p_mod} csel={p_csel} same={p_same}"
+        )
+
+
+def patch_ipc_control_port_options_macos(fk: FilesetKernel) -> None:
+    """Match macOS ipc_control_port_options (0x2e -> 0x0e) so pinned-port guards are non-fatal.
+
+    iPadOS sets bit 5 (0x20, IPC_CONTROL_PORT_OPTIONS_PINNED_HARD) in ipc_control_port_options,
+    causing EXC_GUARD / GUARD_TYPE_MACH_PORT (ILLEGAL_MOVE) SIGKILL on 3rd-party macOS apps
+    such as Firefox and Google Chrome Helper. macOS 27.3 ships with 0x0e (soft/non-fatal).
+    """
+    seg = fk.entries["com.apple.kernel"].segments["__TEXT_EXEC"]
+    hits: list[int] = []
+    for off in range(0, seg.filesize - 8, 4):
+        va = seg.vmaddr + off
+        if fk.read_u32(va) == 0x5280C088 and fk.read_u32(va + 4) == 0x6A0802BF:  # mov w8, #0x604; tst w21, w8
+            hits.append(va)
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 _mach_port_guard_exception_pinned anchor, got {len(hits)}")
+    anchor = hits[0]
+    # Walk back up to 0x20 bytes for `adrp x8, page; ldrb w8, [x8, #off]; tbnz w8, #4, ...`
+    opt_va: int | None = None
+    for off in range(8, 0x24, 4):
+        va = anchor - off
+        w0, w1, w2 = fk.read_u32(va), fk.read_u32(va + 4), fk.read_u32(va + 8)
+        if (w0 & 0x9F00001F) == 0x90000008 and (w1 & 0xFFC003FF) == 0x39400108 and (w2 & 0xFFF8001F) == 0x37200008:
+            imm = (((w0 >> 5) & 0x7FFFF) << 2) | ((w0 >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            page = (va & ~0xFFF) + (imm << 12)
+            imm12 = (w1 >> 10) & 0xFFF
+            opt_va = page + imm12
+            break
+    if opt_va is None:
+        raise LookupError(f"Could not locate ipc_control_port_options load before {anchor:#x}")
+    fk.patch_bytes(
+        "ipc.control_port_options_macos",
+        opt_va,
+        b"\x0e",
+        expected=b"\x2e",
+        note="Clear PINNED_HARD (0x2e -> 0x0e) in ipc_control_port_options for macOS parity (fixes Firefox & Chrome Helper EXC_GUARD)",
+    )
+
 
 def patch_ppl_pmap_cs_allow_untrusted(fk: FilesetKernel) -> None:
     """Allow ad-hoc and Developer ID binaries outside TrustCache in pmap_cs (macOS parity).
@@ -869,13 +1273,11 @@ def patch_sandbox_disable_ios_platform(fk: FilesetKernel) -> None:
         raise LookupError(f"Expected 1 platform_sandbox blraa eval site for {plat_va:#x}, got {matches}")
 
     site = matches[0]
-    fk.patch_u32(
-        "sandbox.disable_ios_platform",
-        site,
-        0xD2800000,  # mov x0, #0 (SB_RESULT_ALLOW)
-        expected_insn=0xD73F0918,
-        note=f"Return ALLOW from iOS platform_sandbox ({plat_va:#x}) eval in sb_evaluate",
-    )
+    fk._sb_platform_eval_site = site
+    fk._sb_platform_va = plat_va
+    # Note: site is hooked by sandbox_ext_cave (sandbox_platform_eval_trampoline) in
+    # patch_bsd_compat_cave so mpo_priv_grant still receives SB_RESULT_GRANT (bit 33)
+    # while all other ops return 0 (SB_RESULT_ALLOW).
 
     # Also skip evaluating per-process compiled macOS sandbox profiles in sb_evaluate().
     # macOS 27.3 libsandbox.1.dylib compiles profiles using macOS operation indices that
@@ -1811,6 +2213,9 @@ def patch_audit_and_csrctl_cave(
     sc_map: dict[int, int],
     cave_src: Path,
     single_volume: bool = True,
+    port_sandbox: bool = False,
+    port_quarantine: bool = False,
+    port_vpks: bool = False,
 ) -> dict[str, int]:
     """Compile and inject BSM audit, csrctl, S_ISUID/S_ISGID, APFS vol.fs_spec,
     IOKit IOAccelerator alias, in-kernel SysV semaphores, and in-kernel sendfile cave."""
@@ -2082,9 +2487,24 @@ def patch_audit_and_csrctl_cave(
             note=f"Translate macOS AppleAVD createDecoder in/out (+8B) -> {parity_syms['cave_avd_create_decoder']:#x}",
         )
 
+    # Locate _ml_phys_write_data for STLUR* MAP_JIT write fallback (AT S1E0W + physmap store)
+    mpw_str = fk.find_cstring(b"Invalid size %d for ml_phys_write_data", "com.apple.kernel")
+    mpw_xrefs = fk.find_adrp_add_xrefs(mpw_str, "com.apple.kernel")
+    if len(mpw_xrefs) != 1:
+        raise LookupError(f"Expected 1 ml_phys_write_data panic string xref, got {len(mpw_xrefs)}")
+    ml_phys_write_data_va = None
+    for off in range(4, 0x300, 4):
+        va = mpw_xrefs[0] - off
+        if fk.read_u32(va) == 0xD503237F:  # pacibsp
+            ml_phys_write_data_va = va
+            break
+    if ml_phys_write_data_va is None:
+        raise LookupError(f"Could not find pacibsp of ml_phys_write_data before {mpw_xrefs[0]:#x}")
+
     externals = {
         "copyin": copyin_va,
         "copyout": copyout_va,
+        "ml_phys_write_data": ml_phys_write_data_va,
         "kauth_cred_proc_update": sugid["kauth_update_va"],
         "exec_sugid_ret_zero": sugid["ret_zero_va"],
         "exec_sugid_ret_nonzero": sugid["ret_nonzero_va"],
@@ -2243,24 +2663,9 @@ def patch_audit_and_csrctl_cave(
         note=f"OSMetaClass::getMetaClassWithName('IOAccelerator') -> IOAcceleratorES ({metacast['es_meta_va']:#x})",
     )
 
-    # 6. Allow macOS sandbox_init() / sandbox_apply() (Sandbox policy_syscall 0 & 1) and policy_check_syscall
-    fk.patch_u32(
-        "sandbox.policy_check_syscall_allow_0",
-        sb_sys["check_va"],
-        MOV_W0_0,
-        expected_insn=0xD503237F,  # pacibsp (after BTI C)
-        note="Allow Sandbox mpo_policy_check_syscall (return 0)",
-    )
-    fk.patch_u32(
-        "sandbox.policy_check_syscall_allow_1",
-        sb_sys["check_va"] + 4,
-        RET,
-        expected_insn=fk.read_u32(sb_sys["check_va"] + 4),
-        note="Return 0 from Sandbox mpo_policy_check_syscall",
-    )
-    # 6b. Scoped sandbox-state tracking cave (sandbox_ext_cave.c) so libxpc
-    #     xpc_main() `sandbox_check(getpid(), NULL, 0)` returns 1 strictly for
-    #     processes that called SET_PROFILE (call <= 1) or hit hook..execve() error exit.
+    # 6. Sandbox policy syscall compatibility: when stock iPadOS Sandbox.kext is kept
+    #    (not replaced by macOS Sandbox.kext via kextport), allow mpo_policy_check_syscall
+    #    and track sandboxed processes via sandbox_ext_cave.c.
     p_pid_off = None
     getpid_va = sc_map[20]
     for off in range(0, 0x24, 4):
@@ -2272,66 +2677,94 @@ def patch_audit_and_csrctl_cave(
     if p_pid_off is None:
         raise LookupError(f"Could not locate p_pid load in sys_getpid ({getpid_va:#x})")
 
-    sb_ext_src = cave_src.parent / "sandbox_ext_cave.c"
-    sb_ext_budget = 0x600
-    sb_ext_data_budget = 0x820
-    sb_ext_va = fk.allocate_exec_cave(sb_ext_budget, align=16, near_va=code_va)
-    if not (k_exec.vmaddr <= sb_ext_va and sb_ext_va + sb_ext_budget <= k_exec.vmaddr + k_exec.vmsize):
-        raise RuntimeError(f"Sandbox ext cave {sb_ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
-    sb_ext_data_va = fk.allocate_data_cave(sb_ext_data_budget, align=16)
-    sb_ext_code, sb_ext_syms, sb_ext_bss = compile_cave(
-        sb_ext_src,
-        code_va=sb_ext_va,
-        data_va=sb_ext_data_va,
-        externals={
-            "copyin": copyin_va,
-            "copyout": copyout_va,
-            "k_proc_pidversion": proc_pidver_va,
-            "k_proc_find": proc_find_va,
-            "k_proc_rele": proc_rele_va,
-            "sandbox_policy_syscall_resume": sb_sys["syscall_va"] + 4,
-        },
-        defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
-    )
-    if len(sb_ext_code) > sb_ext_budget or sb_ext_bss > sb_ext_data_budget:
-        raise RuntimeError(
-            f"Sandbox ext cave exceeded budget: code={len(sb_ext_code):#x}, bss={sb_ext_bss:#x}"
+    if not port_sandbox:
+        fk.patch_u32(
+            "sandbox.policy_check_syscall_allow_0",
+            sb_sys["check_va"],
+            MOV_W0_0,
+            expected_insn=0xD503237F,  # pacibsp (after BTI C)
+            note="Allow Sandbox mpo_policy_check_syscall (return 0)",
         )
-    fk.patch_bytes(
-        "cave.sandbox_ext_code",
-        sb_ext_va,
-        sb_ext_code,
-        expected=b"\x00" * len(sb_ext_code),
-        note=f"Compiled {sb_ext_src.name} ({len(sb_ext_code)} B code, {sb_ext_bss} B bss @ {sb_ext_data_va:#x}, p_pid=+{p_pid_off:#x})",
-    )
-    fk.patch_u32(
-        "sandbox.policy_syscall_set_profile_noop",
-        sb_sys["syscall_va"],
-        fk.encode_b(sb_sys["syscall_va"], sb_ext_syms["sandbox_policy_syscall_ext_trampoline"]),
-        expected_insn=0xD503237F,  # pacibsp (after BTI C)
-        note=f"Track SET_PROFILE (0/1) & answer scoped CHECK_POLICY (2) op==NULL -> {sb_ext_syms['sandbox_policy_syscall_ext_trampoline']:#x}",
-    )
-    execve_err_va, execve_rd = _find_sandbox_execve_err_site(fk)
-    if execve_rd != 20:
-        raise AssertionError(f"Expected hook..execve() error reg w20, got w{execve_rd} at {execve_err_va:#x}")
-    # Verify prologue saves proc_t (x2) into x21 (`mov x21, x2` == 0xAA0203F5)
-    has_x21 = False
-    for va in range(execve_err_va, execve_err_va - 0x2000, -4):
-        if fk.read_u32(va) == 0xD503237F:  # pacibsp
-            for pva in range(va, va + 0x50, 4):
-                if fk.read_u32(pva) == 0xAA0203F5:
-                    has_x21 = True
-                    break
-            break
-    if not has_x21:
-        raise AssertionError(f"Could not verify `mov x21, x2` in hook..execve() prologue before {execve_err_va:#x}")
-    fk.patch_u32(
-        "sandbox.execve_no_kill",
-        execve_err_va,
-        fk.encode_b(execve_err_va, sb_ext_syms["sandbox_execve_mark_trampoline"], link=True),
-        expected_insn=0x52800034,  # mov w20, #1
-        note=f"Record hook..execve() pidversion & return w20=0 -> {sb_ext_syms['sandbox_execve_mark_trampoline']:#x}",
-    )
+        fk.patch_u32(
+            "sandbox.policy_check_syscall_allow_1",
+            sb_sys["check_va"] + 4,
+            RET,
+            expected_insn=fk.read_u32(sb_sys["check_va"] + 4),
+            note="Return 0 from Sandbox mpo_policy_check_syscall",
+        )
+        # 6b. Scoped sandbox-state tracking cave (sandbox_ext_cave.c) so libxpc
+        #     xpc_main() `sandbox_check(getpid(), NULL, 0)` returns 1 strictly for
+        #     processes that called SET_PROFILE (call <= 1) or hit hook..execve() error exit.
+        sb_ext_src = cave_src.parent / "sandbox_ext_cave.c"
+        sb_ext_budget = 0x600
+        sb_ext_data_budget = 0x820
+        sb_ext_va = fk.allocate_exec_cave(sb_ext_budget, align=16, near_va=code_va)
+        if not (k_exec.vmaddr <= sb_ext_va and sb_ext_va + sb_ext_budget <= k_exec.vmaddr + k_exec.vmsize):
+            raise RuntimeError(f"Sandbox ext cave {sb_ext_va:#x} fell outside com.apple.kernel.__TEXT_EXEC")
+        sb_ext_data_va = fk.allocate_data_cave(sb_ext_data_budget, align=16)
+        sb_ext_code, sb_ext_syms, sb_ext_bss = compile_cave(
+            sb_ext_src,
+            code_va=sb_ext_va,
+            data_va=sb_ext_data_va,
+            externals={
+                "copyin": copyin_va,
+                "copyout": copyout_va,
+                "k_proc_pidversion": proc_pidver_va,
+                "k_proc_find": proc_find_va,
+                "k_proc_rele": proc_rele_va,
+                "sandbox_policy_syscall_resume": sb_sys["syscall_va"] + 4,
+            },
+            defines={"P_PID_OFF": f"{p_pid_off:#x}u"},
+        )
+        if len(sb_ext_code) > sb_ext_budget or sb_ext_bss > sb_ext_data_budget:
+            raise RuntimeError(
+                f"Sandbox ext cave exceeded budget: code={len(sb_ext_code):#x}, bss={sb_ext_bss:#x}"
+            )
+        fk.patch_bytes(
+            "cave.sandbox_ext_code",
+            sb_ext_va,
+            sb_ext_code,
+            expected=b"\x00" * len(sb_ext_code),
+            note=f"Compiled {sb_ext_src.name} ({len(sb_ext_code)} B code, {sb_ext_bss} B bss @ {sb_ext_data_va:#x}, p_pid=+{p_pid_off:#x})",
+        )
+        fk.patch_u32(
+            "sandbox.policy_syscall_set_profile_noop",
+            sb_sys["syscall_va"],
+            fk.encode_b(sb_sys["syscall_va"], sb_ext_syms["sandbox_policy_syscall_ext_trampoline"]),
+            expected_insn=0xD503237F,  # pacibsp (after BTI C)
+            note=f"Track SET_PROFILE (0/1) & answer scoped CHECK_POLICY (2) op==NULL -> {sb_ext_syms['sandbox_policy_syscall_ext_trampoline']:#x}",
+        )
+        execve_err_va, execve_rd = _find_sandbox_execve_err_site(fk)
+        if execve_rd != 20:
+            raise AssertionError(f"Expected hook..execve() error reg w20, got w{execve_rd} at {execve_err_va:#x}")
+        # Verify prologue saves proc_t (x2) into x21 (`mov x21, x2` == 0xAA0203F5)
+        has_x21 = False
+        for va in range(execve_err_va, execve_err_va - 0x2000, -4):
+            if fk.read_u32(va) == 0xD503237F:  # pacibsp
+                for pva in range(va, va + 0x50, 4):
+                    if fk.read_u32(pva) == 0xAA0203F5:
+                        has_x21 = True
+                        break
+                break
+        if not has_x21:
+            raise AssertionError(f"Could not verify `mov x21, x2` in hook..execve() prologue before {execve_err_va:#x}")
+        fk.patch_u32(
+            "sandbox.execve_no_kill",
+            execve_err_va,
+            fk.encode_b(execve_err_va, sb_ext_syms["sandbox_execve_mark_trampoline"], link=True),
+            expected_insn=0x52800034,  # mov w20, #1
+            note=f"Record hook..execve() pidversion & return w20=0 -> {sb_ext_syms['sandbox_execve_mark_trampoline']:#x}",
+        )
+        sb_plat_site = getattr(fk, "_sb_platform_eval_site", None)
+        if sb_plat_site is not None:
+            sb_plat_va = getattr(fk, "_sb_platform_va", 0)
+            fk.patch_u32(
+                "sandbox.disable_ios_platform",
+                sb_plat_site,
+                fk.encode_b(sb_plat_site, sb_ext_syms["sandbox_platform_eval_trampoline"], link=True),
+                expected_insn=0xD73F0918,  # blraa x8, x24
+                note=f"Allow platform_sandbox ({sb_plat_va:#x}) for mpo_priv_grant (0x8610), ALLOW all other ops -> {sb_ext_syms['sandbox_platform_eval_trampoline']:#x}",
+            )
     mac_sc_unix_va = _find_mac_proc_check_syscall_unix(fk, tbl_va)
     fk.patch_u32(
         "bsd.mac_proc_check_syscall_unix_allow_0",
@@ -2507,13 +2940,15 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 11. Minimal "Quarantine" MAC policy shim on __mac_syscall (#381) for cfprefsd & responsibility_init
-    fk.patch_u32(
-        "bsd.mac_syscall_quarantine",
-        sc_map[381],
-        fk.encode_b(sc_map[381], syms["mac_syscall_quarantine_trampoline"]),
-        expected_insn=0xD503237F,  # pacibsp
-        note=f"Handle macOS Quarantine policy in __mac_syscall (#381) -> {syms['mac_syscall_quarantine_trampoline']:#x}",
-    )
+    #     (skipped when native macOS Quarantine.kext is ported via kextport).
+    if not port_quarantine:
+        fk.patch_u32(
+            "bsd.mac_syscall_quarantine",
+            sc_map[381],
+            fk.encode_b(sc_map[381], syms["mac_syscall_quarantine_trampoline"]),
+            expected_insn=0xD503237F,  # pacibsp
+            note=f"Handle macOS Quarantine policy in __mac_syscall (#381) -> {syms['mac_syscall_quarantine_trampoline']:#x}",
+        )
 
     # 13. Sync task->audit_token.val[6] with BSM audit cave ASID (fixes launchservicesd LSSessionsDictionary)
     # Verify task_set_tokens offsets used by proc_read_task_asid (+0x318, PAC 0xb91f, asid +0x14, pid +0x18)
@@ -2553,25 +2988,26 @@ def patch_audit_and_csrctl_cave(
     )
 
     # 15. Resolve AppleSEPKeyStore session keybag handle (-3) via BSM auid (device bag 0 for root/daemons)
-    #     instead of iOS education persona_id (which returns -1 / 0xe00002c2 on macOS).
-    aks_site = _find_aks_session_persona_site(fk)
-    if aks_site is not None:
-        bl_va, bhi_va, reg_r = aks_site
-        csel_insn = 0x1A800000 | (reg_r << 16) | (8 << 12) | (31 << 5) | reg_r  # csel wR, wzr, wR, hi
-        fk.patch_u32(
-            "aks.session_get_auid",
-            bl_va,
-            fk.encode_b(bl_va, syms["aks_get_session_auid"], link=True),
-            expected_insn=fk.read_u32(bl_va),
-            note=f"Use BSM auid instead of persona_id for AKS session handle -3 -> {syms['aks_get_session_auid']:#x}",
-        )
-        fk.patch_u32(
-            "aks.session_fallback_device_bag",
-            bhi_va,
-            csel_insn,
-            expected_insn=fk.read_u32(bhi_va),
-            note=f"Fallback to device keybag (0) when auid is root/unset in AKS session resolver (w{reg_r})",
-        )
+    #     instead of iOS education persona_id (skipped when AppleVPKeyStore replaces AppleSEPKeyStore).
+    if not port_vpks:
+        aks_site = _find_aks_session_persona_site(fk)
+        if aks_site is not None:
+            bl_va, bhi_va, reg_r = aks_site
+            csel_insn = 0x1A800000 | (reg_r << 16) | (8 << 12) | (31 << 5) | reg_r  # csel wR, wzr, wR, hi
+            fk.patch_u32(
+                "aks.session_get_auid",
+                bl_va,
+                fk.encode_b(bl_va, syms["aks_get_session_auid"], link=True),
+                expected_insn=fk.read_u32(bl_va),
+                note=f"Use BSM auid instead of persona_id for AKS session handle -3 -> {syms['aks_get_session_auid']:#x}",
+            )
+            fk.patch_u32(
+                "aks.session_fallback_device_bag",
+                bhi_va,
+                csel_insn,
+                expected_insn=fk.read_u32(bhi_va),
+                note=f"Fallback to device keybag (0) when auid is root/unset in AKS session resolver (w{reg_r})",
+            )
 
     if ioacc_sites is not None:
         fk.patch_u32(
@@ -4776,6 +5212,24 @@ def patch_trackpad_personality(fk: FilesetKernel) -> None:
     if patched == 0:
         raise LookupError("Could not locate any parser-type=1001 trackpad personalities in PRELINK_INFO")
 
+    # Also align iPad trackpad `parser-options` from iPadOS 135 (0x87) -> macOS 39 (0x27,
+    # used by 100% of MacBook & Magic Trackpad personalities in macOS 26C62 KDK) so native
+    # macOS MTTrackpadHIDManager gestures including Accessibility Three-Finger Drag work.
+    opt_pat = _re.compile(rb"(<key>parser-options</key>\s*)<integer>135</integer>")
+    opt_patched = 0
+    for m in opt_pat.finditer(fk.buf):
+        val_off = m.start() + len(m.group(1))
+        fk.patch_bytes(
+            f"iokit.trackpad_parser_options_{opt_patched}",
+            fk.off_to_va(val_off),
+            b"<integer>39</integer> ",
+            expected=b"<integer>135</integer>",
+            note="Switch trackpad parser-options 135 -> 39 (macOS gesture/3-finger-drag parity)",
+        )
+        opt_patched += 1
+    if opt_patched == 0:
+        raise LookupError("Could not locate any parser-options=135 trackpad personalities in PRELINK_INFO")
+
 
 def patch_magic_keyboard_builtin(fk: FilesetKernel) -> None:
     """Mark iPad Magic Keyboard DM and Trackpad personalities as Built-In for macOS.
@@ -6469,6 +6923,8 @@ def apply_all_kernel_patches(
     patch_amfi_dyld_policy(fk)
     patch_amfi_map_jit(fk)
     patch_ppl_allow_map_jit(fk)
+    patch_vm_map_macos_jit(fk)
+    patch_ipc_control_port_options_macos(fk)
     patch_ppl_pmap_cs_allow_untrusted(fk)
     patch_amfi_launch_constraints(fk)
     patch_amfi_vnode_check_signature(fk)
@@ -6477,10 +6933,11 @@ def apply_all_kernel_patches(
     patch_amfi_ce_linear_scan(fk)
     patch_apfs_ssv_livefs(fk)
     patch_apfs_unencrypted_data(fk)
-    if single_volume:
+    allow_root_rw = single_volume or (os.environ.get("MACOSONIPAD_ALLOW_ROOT_RW", "0") == "1")
+    if allow_root_rw:
         patch_apfs_mount_upgrade_rw(fk)
     patch_bsd_rootvp_unsealed(fk)
-    patch_bsd_allow_root_rw_remount(fk, allow_root_rw=single_volume)
+    patch_bsd_allow_root_rw_remount(fk, allow_root_rw=allow_root_rw)
     patch_bsd_allow_chroot(fk, sc_map)
     patch_cs_preserve_cms_blob(fk)
     patch_bsd_arm64e_preview_abi(fk)
@@ -6514,28 +6971,9 @@ def apply_all_kernel_patches(
     if os.environ.get("MACOSONIPAD_NO_HDCP_WAIT", "1") == "1":
         patch_hdcp_and_hpm_no_deadlock(fk)
     patch_lifs_no_vfs_setowner(fk)
-    patch_aks_lock_state_unlocked(fk)
-    patch_watchdog_disable_timeout(fk)
-    patch_amfi_skip_seatbelt_profiles(fk)
-    patch_sandbox_missing_builtin(fk)
-    patch_sandbox_disable_ios_platform(fk)
-    patch_vm_global_extended_va(fk)
-    patch_bsd_use_kernelmanagerd(fk)
-    patch_vm_enable_swap(fk)
-    patch_nosys_no_sigsys(fk, sc_map)
-    patch_audit_and_csrctl_cave(fk, tbl_va, sc_map, Path(cave_src), single_volume=single_volume)
-    if not single_volume:
-        patch_vfs_firmlinks(fk, Path(cave_src).parent)
-    if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
-        patch_s2idle_sleep(fk)
-    patch_nvram_block_mac_vars(fk)
-    if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
-        patch_debug_exception_triage(fk)
-
     kextport_env = os.environ.get("MACOSONIPAD_KEXTPORT", "").strip()
+    kp_names: list[str] = []
     if kextport_env and kextport_env != "0":
-        from patcher.kextport import port_kexts, verify_kextport
-
         kp_names = (
             [
                 "IOBluetoothFamily",
@@ -6546,10 +6984,52 @@ def apply_all_kernel_patches(
                 "AppleBluetoothMultitouch",
                 "AppleHIDMouse",
                 "AppleBluetoothHIDMouse",
+                "Sandbox",
+                "Quarantine",
+                "exfat",
+                "msdosfs",
+                "ALF",
+                "smbfs",
+                "HFS",
             ]
             if kextport_env == "1"
             else [n.strip() for n in kextport_env.split(",") if n.strip()]
         )
+    port_sandbox = "Sandbox" in kp_names
+    port_quarantine = "Quarantine" in kp_names
+    port_vpks = "AppleVPKeyStore" in kp_names
+
+    if not port_vpks:
+        patch_aks_lock_state_unlocked(fk)
+    patch_watchdog_disable_timeout(fk)
+    if not port_sandbox:
+        patch_amfi_skip_seatbelt_profiles(fk)
+        patch_sandbox_missing_builtin(fk)
+        patch_sandbox_disable_ios_platform(fk)
+    patch_vm_global_extended_va(fk)
+    patch_bsd_use_kernelmanagerd(fk)
+    patch_vm_enable_swap(fk)
+    patch_nosys_no_sigsys(fk, sc_map)
+    patch_audit_and_csrctl_cave(
+        fk,
+        tbl_va,
+        sc_map,
+        Path(cave_src),
+        single_volume=single_volume,
+        port_sandbox=port_sandbox,
+        port_quarantine=port_quarantine,
+        port_vpks=port_vpks,
+    )
+    if not single_volume:
+        patch_vfs_firmlinks(fk, Path(cave_src).parent)
+    if os.environ.get("MACOSONIPAD_S2IDLE", "1") == "1":
+        patch_s2idle_sleep(fk)
+    patch_nvram_block_mac_vars(fk)
+    if os.environ.get("MACOSONIPAD_DEBUG_EXC") == "1":
+        patch_debug_exception_triage(fk)
+
+    if kp_names:
+        from patcher.kextport import port_kexts, verify_kextport
         from patcher.config import get_scratch_dir
 
         sym_p = Path(
@@ -6560,8 +7040,8 @@ def apply_all_kernel_patches(
         kp_ver = verify_kextport(fk, kp_names)
         print(
             f"  kextport: {kp_res['ported']} "
-            f"(exec_used={kp_res['exec_used']:#x}, data_grow={kp_res['data_grow']:#x}, "
-            f"fixups={kp_ver['fixups_verified']})"
+            f"(text_used={kp_res['text_used']:#x}, exec_used={kp_res['exec_used']:#x}, "
+            f"data_grow={kp_res['data_grow']:#x}, fixups={kp_ver['fixups_verified']})"
         )
 
     if not fk.verify_corecrypto_fips():

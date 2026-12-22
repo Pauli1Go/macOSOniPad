@@ -55,8 +55,21 @@ struct sandbox_container_arg {
     uint64_t flags;        /* +0x20 */
 };
 
+struct sandbox_ext_consume_arg {
+    uint64_t token_ptr;       /* +0x00 */
+    uint64_t token_len;       /* +0x08 */
+    uint64_t out_handle_ptr;  /* +0x10 */
+};
+
+struct sandbox_ext_release_arg {
+    uint64_t handle;          /* +0x00 */
+};
+
+#define SANDBOX_FAKE_HANDLE_HI 0x53424558ULL
+
 static uint32_t g_sandboxed_pidvers[SANDBOX_RING_SIZE];
 static uint32_t g_sandboxed_cursor;
+static uint32_t g_ext_handle_seq;
 
 static inline uint32_t atomic_inc_u32(uint32_t *ptr) {
     uint32_t old, next, status;
@@ -153,6 +166,39 @@ int sandbox_container_path_ext(void *p, uint64_t uarg) {
 }
 
 /*
+ * Handles call == 6 (SYSCALL_EXTENSION_CONSUME) for tracked sandboxed processes.
+ * When cred->sandbox == NULL, Sandbox.kext returns handle == 0 (no-op), which
+ * causes callers like Sharing.framework's SFEnterSandbox (sharingd -> AirDrop /
+ * Share Sheet) to treat handle == 0 as fatal failure. Return a unique non-zero
+ * synthetic handle for tracked processes so consume() succeeds cleanly.
+ */
+int sandbox_ext_consume_ext(void *p, uint64_t uarg) {
+    if (!p || !uarg) return 0;
+    uint32_t pv = k_proc_pidversion(p);
+    if (!sandbox_is_tracked(pv)) return 0;
+    struct sandbox_ext_consume_arg a;
+    if (copyin(uarg, &a, sizeof(a)) != 0) return 0;
+    if (a.out_handle_ptr == 0ULL) return 0;
+    uint32_t seq = atomic_inc_u32(&g_ext_handle_seq) + 1u;
+    if (seq == 0u) seq = 1u;
+    uint64_t h = (SANDBOX_FAKE_HANDLE_HI << 32) | (uint64_t)seq;
+    if (copyout(&h, a.out_handle_ptr, sizeof(h)) != 0) return 0;
+    return 1;
+}
+
+/*
+ * Handles call == 7 (SYSCALL_EXTENSION_RELEASE) for synthetic handles issued by
+ * sandbox_ext_consume_ext so release() returns 0 instead of ENOENT/EINVAL.
+ */
+int sandbox_ext_release_ext(void *p, uint64_t uarg) {
+    if (!p || !uarg) return 0;
+    struct sandbox_ext_release_arg a;
+    if (copyin(uarg, &a, sizeof(a)) != 0) return 0;
+    if ((a.handle >> 32) != SANDBOX_FAKE_HANDLE_HI) return 0;
+    return 1;
+}
+
+/*
  * Replaces Sandbox mpo_policy_syscall(proc_t p, int call, user_addr_t arg)
  * `pacibsp` entry (after `bti c`).
  */
@@ -164,6 +210,10 @@ __attribute__((naked)) void sandbox_policy_syscall_ext_trampoline(void) {
         "b.eq 4f\n"            /* SYSCALL_CHECK_POLICY -> scoped op==NULL check */
         "cmp  w1, #4\n"
         "b.eq 6f\n"            /* CONTAINER_PATH -> scoped self fallback for PlugInKit */
+        "cmp  w1, #6\n"
+        "b.eq 7f\n"            /* EXTENSION_CONSUME -> non-zero handle for tracked procs */
+        "cmp  w1, #7\n"
+        "b.eq 8f\n"            /* EXTENSION_RELEASE -> accept synthetic handles */
         "cmp  w1, #0x16\n"
         "b.eq 2f\n"
         "cmp  w1, #0x1f\n"     /* sandcastle_pattern_set (macOS-only; prevents sandboxd 100% CPU loop) */
@@ -211,6 +261,30 @@ __attribute__((naked)) void sandbox_policy_syscall_ext_trampoline(void) {
         "ldr  x2, [sp, #32]\n"
         "ldp  x29, x30, [sp], #48\n"
         "b    sandbox_policy_syscall_resume\n"
+        "7:\n"
+        "pacibsp\n"
+        "stp  x29, x30, [sp, #-48]!\n"
+        "stp  x0, x1, [sp, #16]\n"
+        "str  x2, [sp, #32]\n"
+        "mov  x1, x2\n"
+        "bl   sandbox_ext_consume_ext\n"
+        "cbnz w0, 5f\n"
+        "ldp  x0, x1, [sp, #16]\n"
+        "ldr  x2, [sp, #32]\n"
+        "ldp  x29, x30, [sp], #48\n"
+        "b    sandbox_policy_syscall_resume\n"
+        "8:\n"
+        "pacibsp\n"
+        "stp  x29, x30, [sp, #-48]!\n"
+        "stp  x0, x1, [sp, #16]\n"
+        "str  x2, [sp, #32]\n"
+        "mov  x1, x2\n"
+        "bl   sandbox_ext_release_ext\n"
+        "cbnz w0, 5f\n"
+        "ldp  x0, x1, [sp, #16]\n"
+        "ldr  x2, [sp, #32]\n"
+        "ldp  x29, x30, [sp], #48\n"
+        "b    sandbox_policy_syscall_resume\n"
         "5:\n"
         "ldp  x29, x30, [sp], #48\n"
         "mov  x0, #0\n"
@@ -232,5 +306,24 @@ __attribute__((naked)) void sandbox_execve_mark_trampoline(void) {
         "ldp  x29, x30, [sp], #16\n"
         "mov  w20, #0\n"
         "retab\n"
+    );
+}
+
+/*
+ * Replaces `blraa x8, x24` (platform_sandbox eval) in Sandbox _sb_evaluate_internal.
+ * Evaluates real platform_sandbox strictly for mpo_priv_grant (`*(uint16_t *)x19 == 0x8610`)
+ * so entitlement-gated privileges (e.g. com.apple.private.network.socket-delegate for
+ * AirDrop/NECP) receive SB_RESULT_GRANT (bit 33), while returning 0 (ALLOW) for all other ops.
+ */
+__attribute__((naked)) void sandbox_platform_eval_trampoline(void) {
+    __asm__ volatile(
+        "ldrh w9, [x19]\n"
+        "mov  w10, #0x8610\n"
+        "cmp  w9, w10\n"
+        "b.eq 1f\n"
+        "mov  x0, #0\n"
+        "ret\n"
+        "1:\n"
+        "braa x8, x24\n"
     );
 }

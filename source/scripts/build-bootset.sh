@@ -136,10 +136,11 @@ if g9g12_dir and Path(g9g12_dir).is_dir():
         else:
             extras.append(p)
 if not extra_cdhashes:
-    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01 & .05)
+    # Deterministic SHA-256 cdhashes of tools/patch_dsc.py-patched 26C62 subcaches (.01, .05, .15)
     extra_cdhashes = [
-        bytes.fromhex("4a88c7cb30a712f97bd26e64670514ea7671e259"),
+        bytes.fromhex("4e8d6b9160dfdf09eac65523879760fdbb8e4993"),
         bytes.fromhex("1657f5ab7c909af3ac810c24cf5b848106f408ee"),
+        bytes.fromhex("c83d0be971b623edbbeb001cfa9c9bdb7c5688b0"),
     ]
 # Optionally stage & re-sign host Apple CLT debugserver with task_for_pid-allow for remote LLDB
 dbg_src = Path("/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver")

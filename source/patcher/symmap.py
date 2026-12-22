@@ -509,9 +509,11 @@ def match_module(
         if not added and not cb_added:
             break
 
-    # P4b: monotone linear anchor gap matching (for near-identical binaries like corecrypto)
-    # Between two consecutive matched functions (k0, i0) and (k1, i1) with equal gap size,
-    # match interior functions whose normalized instruction streams match identically.
+    # P4b: monotone linear anchor gap matching (equal-gap + LSE/LLSC-tolerant + unequal-gap DP)
+    # Between two consecutive matched functions (k0, i0) and (k1, i1), match interior functions
+    # using normalized instruction streams, LSE-tolerant opcode multisets, and matched callees.
+    from collections import Counter
+
     k_idx_map = {a: idx for idx, a in enumerate(k_code_vas) if a in k_words}
     i_idx_map = {a: idx for idx, a in enumerate(i_code_vas) if a in i_words}
     pairs = sorted((k_idx_map[kv], i_idx_map[iv]) for kv, iv in matched.items() if kv in k_idx_map and iv in i_idx_map)
@@ -520,23 +522,111 @@ def match_module(
         if inversions * 20 <= len(pairs):  # <= 5% inversions -> monotone layout
             k_nw_cache = {a: tuple(norm_insn(w) for w in ws) for a, ws in k_words.items()}
             i_nw_cache = {a: tuple(norm_insn(w) for w in ws) for a, ws in i_words.items()}
-            for (k0, i0), (k1, i1) in zip(pairs, pairs[1:]):
-                gap = k1 - k0
-                if 1 < gap <= 32 and gap == (i1 - i0):
-                    for d in range(1, gap):
-                        kv = k_code_vas[k0 + d]
-                        iv = i_code_vas[i0 + d]
-                        knw = k_nw_cache.get(kv)
-                        inw = i_nw_cache.get(iv)
-                        if not knw or not inw:
-                            continue
-                        if knw == inw:
-                            add_m(kv, iv)
-                        elif len(knw) == len(inw) and len(knw) >= 8:
-                            eq = sum(1 for a, b in zip(knw, inw) if a == b)
-                            thresh = 70 if (gap <= 8 and len(knw) >= 20) else 85
-                            if eq * 100 >= len(knw) * thresh:
-                                add_m(kv, iv)
+
+            def _func_sim(kv: int, iv: int) -> float:
+                knw = k_nw_cache.get(kv)
+                inw = i_nw_cache.get(iv)
+                if not knw or not inw:
+                    return 0.0
+                if knw == inw:
+                    return 1.0
+                lk, li = len(knw), len(inw)
+                if min(lk, li) * 3 < max(lk, li) and abs(lk - li) > 16:
+                    return 0.0
+                # Opcode-multiset Dice similarity (naturally tolerates M1 LSE vs A12Z LL/SC atomics)
+                ck, ci = Counter(knw), Counter(inw)
+                inter = sum((ck & ci).values())
+                dice = (2.0 * inter) / (lk + li)
+                # Also compare opcode-only (top 11 bits) so register-allocation shifts don't hide identical bodies
+                ok = Counter(w >> 21 for w in knw)
+                oi = Counter(w >> 21 for w in inw)
+                odice = (2.0 * sum((ok & oi).values())) / (lk + li)
+                score = max(dice, odice * 0.85)
+                # Bonus if matched callees align
+                k_cal = [matched[t] for _, t in k_bl[kv] if t in matched]
+                i_cal = [t for _, t in i_bl[iv] if t in rev]
+                if k_cal and k_cal == i_cal:
+                    score = min(1.0, score + 0.15)
+                elif k_cal and i_cal:
+                    shared_c = sum((Counter(k_cal) & Counter(i_cal)).values())
+                    if shared_c == 0:
+                        score *= 0.5
+                return score
+
+            for _p4b_round in range(2):
+                pairs = sorted((k_idx_map[kv], i_idx_map[iv]) for kv, iv in matched.items() if kv in k_idx_map and iv in i_idx_map)
+                p4b_added = 0
+                for (k0, i0), (k1, i1) in zip(pairs, pairs[1:]):
+                    kgap = k1 - k0
+                    igap = i1 - i0
+                    if kgap <= 1 or igap <= 1:
+                        continue
+                    if kgap == igap and kgap <= 48:
+                        for d in range(1, kgap):
+                            kv = k_code_vas[k0 + d]
+                            iv = i_code_vas[i0 + d]
+                            if kv in matched or iv in rev:
+                                continue
+                            knw = k_nw_cache.get(kv)
+                            inw = i_nw_cache.get(iv)
+                            if not knw or not inw:
+                                continue
+                            if knw == inw:
+                                if add_m(kv, iv):
+                                    p4b_added += 1
+                            elif len(knw) == len(inw) and len(knw) >= 8:
+                                eq = sum(1 for a, b in zip(knw, inw) if a == b)
+                                thresh = 70 if (kgap <= 8 and len(knw) >= 20) else 85
+                                if eq * 100 >= len(knw) * thresh:
+                                    if add_m(kv, iv):
+                                        p4b_added += 1
+                            elif kgap == 2:
+                                # Single interior function flanked by matched anchors on both sides
+                                sim = _func_sim(kv, iv)
+                                if sim >= 0.20 or len(inw) <= 16:
+                                    if add_m(kv, iv):
+                                        p4b_added += 1
+                            elif kgap <= 16:
+                                sim = _func_sim(kv, iv)
+                                if sim >= 0.45 or (len(knw) <= 12 and len(inw) <= 12 and sim >= 0.25):
+                                    if add_m(kv, iv):
+                                        p4b_added += 1
+                    elif kgap <= 24 and igap <= 24:
+                        # Unequal small gap: monotone DP alignment on high-confidence function matches
+                        nk, ni = kgap - 1, igap - 1
+                        dp = [[0.0] * (ni + 1) for _ in range(nk + 1)]
+                        bt = [[0] * (ni + 1) for _ in range(nk + 1)]
+                        for a in range(nk):
+                            kv = k_code_vas[k0 + 1 + a]
+                            for b in range(ni):
+                                iv = i_code_vas[i0 + 1 + b]
+                                s = _func_sim(kv, iv)
+                                best = dp[a][b + 1]
+                                act = 1
+                                if dp[a + 1][b] > best:
+                                    best = dp[a + 1][b]
+                                    act = 2
+                                lk = len(k_nw_cache.get(kv, ()))
+                                min_s = 0.55 if lk >= 20 else (0.62 if lk >= 8 else 0.90)
+                                if s >= min_s and dp[a][b] + s > best:
+                                    best = dp[a][b] + s
+                                    act = 3
+                                dp[a + 1][b + 1] = best
+                                bt[a + 1][b + 1] = act
+                        a, b = nk, ni
+                        while a > 0 and b > 0:
+                            act = bt[a][b]
+                            if act == 3:
+                                if add_m(k_code_vas[k0 + a], i_code_vas[i0 + b]):
+                                    p4b_added += 1
+                                a -= 1
+                                b -= 1
+                            elif act == 1:
+                                a -= 1
+                            else:
+                                b -= 1
+                if not p4b_added:
+                    break
             # Re-run 2 quick call-graph rounds after gap fills
             for _ in range(2):
                 votes = defaultdict(lambda: defaultdict(int))
@@ -1114,11 +1204,246 @@ def build_symbol_map(
         if top_c >= 2 and (sec_c == 0 or top_c >= 3 * sec_c):
             symbols[nm] = top_iv
             stub_added += 1
+            # Also propagate kernel aliases (e.g. _IOLockTryLock == _lck_mtx_try_lock)
+            if nm in k_name_to_va:
+                for alias_nm in k_va_to_names[k_name_to_va[nm]]:
+                    symbols.setdefault(alias_nm, top_iv)
+    # Propagate aliases for any already-resolved kernel symbol
+    for kv, nms in k_va_to_names.items():
+        found_iv = None
+        for nm in nms:
+            if nm in symbols:
+                found_iv = symbols[nm]
+                break
+        if found_iv is not None:
+            for nm in nms:
+                symbols.setdefault(nm, found_iv)
     if verbose:
         print(
             f"[{time.time()-t0:.2f}s] {len(kext_pairs)} shared kexts: {total_kext_funcs} funcs, "
             f"stub propagation +{stub_added} syms (total {len(symbols)})"
         )
+
+    # Deterministic kernel DATA/KPI resolvers (vnop_*_desc, _VNOP_*, _iftovt_tab, sysctl trees,
+    # __NSConcreteGlobalBlock, _PAGE_SHIFT_CONST, _rootvp, _rootdev, _kauth_cred_*).
+    id_seg = ike.segments["__DATA"]
+    # 1. All _vnop_*_desc descriptors in com.apple.kernel __DATA/__DATA_CONST
+    vnop_descs: dict[str, int] = {}
+    for seg in (id_seg, idc_seg):
+        for o in range(0, seg.filesize - 16, 8):
+            raw = struct.unpack_from("<Q", fk.buf, seg.fileoff + o + 8)[0]
+            d = decode_pac_ptr(raw, fk.base_va)
+            if d and it_seg.vmaddr <= d[0] < it_seg.vmaddr + it_seg.filesize:
+                s = get_cstr(fk.buf, it_regs, d[0], 4)
+                if s:
+                    ss = s.decode()
+                    if ss.startswith("vnop_"):
+                        nm = f"_{ss}_desc"
+                        vnop_descs.setdefault(nm, seg.vmaddr + o)
+                        symbols.setdefault(nm, seg.vmaddr + o)
+                    elif ss == "default" and struct.unpack_from("<I", fk.buf, seg.fileoff + o)[0] == 0:
+                        vnop_descs.setdefault("_vnop_default_desc", seg.vmaddr + o)
+                        symbols.setdefault("_vnop_default_desc", seg.vmaddr + o)
+
+    # 2. Any unresolved _VNOP_<OP> functions referencing their _vnop_<op>_desc + blraa(..., #0x307a)
+    missing_vnops = {
+        f"_vnop_{nm[6:].lower()}_desc": nm
+        for nm in k_name_to_va
+        if nm.startswith("_VNOP_") and nm not in symbols and f"_vnop_{nm[6:].lower()}_desc" in vnop_descs
+    }
+    if missing_vnops:
+        desc_va_to_fn = {vnop_descs[dnm]: fnm for dnm, fnm in missing_vnops.items()}
+        i_code_sorted = sorted(a for a in i_starts if ie[0] <= a < ie[0] + ie[1])
+        vnop_anchor = symbols.get("_VNOP_SETXATTR") or symbols.get("_VNOP_IOCTL") or 0
+        vnop_hits: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for idx, iv in enumerate(i_code_sorted):
+            nxt = i_code_sorted[idx + 1] if idx + 1 < len(i_code_sorted) else ie[0] + ie[1]
+            nw = (nxt - iv) // 4
+            if nw < 6 or nw > 45 or (iv - ie[0]) + nw * 4 > ie[3]:
+                continue
+            ws = struct.unpack_from(f"<{nw}I", fk.buf, ie[2] + (iv - ie[0]))
+            if 0xD2860F51 not in ws:  # mov x17, #0x307a (VNOP PAC discriminator)
+                continue
+            for kind, tgt in extract_data_refs(ws, iv):
+                if kind == 0 and tgt in desc_va_to_fn:
+                    vnop_hits[desc_va_to_fn[tgt]].append((abs(iv - vnop_anchor), iv))
+                    break
+        for fnm, hits in vnop_hits.items():
+            # Prefer the compact KPI wrapper in kpi_vfs (closest to _VNOP_SETXATTR / _VNOP_IOCTL)
+            hits.sort()
+            if len(hits) == 1 or (vnop_anchor and hits[0][0] < 0x10000):
+                symbols.setdefault(fnm, hits[0][1])
+
+    # 3. _iftovt_tab (unique 16 x uint32 file-type -> vtype table in __DATA)
+    if "_iftovt_tab" not in symbols:
+        pat_if = struct.pack("<16I", 0, 7, 4, 0, 2, 0, 3, 0, 1, 0, 5, 0, 6, 0, 0, 8)
+        for seg in (id_seg, idc_seg):
+            idx = fk.buf.find(pat_if, seg.fileoff, seg.fileoff + seg.filesize)
+            if idx != -1:
+                symbols["_iftovt_tab"] = seg.vmaddr + (idx - seg.fileoff)
+                break
+
+    # 4. Sysctl node children lists (_sysctl__net_children, _sysctl__vfs_generic_children, etc.)
+    sysctl_nodes: list[tuple[str, int, int]] = []  # (name, parent_list_va, child_list_va)
+    for seg in (id_seg, idc_seg):
+        for o in range(0, seg.filesize - 56, 8):
+            kind = struct.unpack_from("<I", fk.buf, seg.fileoff + o + 20)[0]
+            if (kind & 0xF) != 1:  # CTLTYPE_NODE
+                continue
+            raw_nm = struct.unpack_from("<Q", fk.buf, seg.fileoff + o + 40)[0]
+            dn = decode_pac_ptr(raw_nm, fk.base_va)
+            if not dn or not (it_seg.vmaddr <= dn[0] < it_seg.vmaddr + it_seg.filesize):
+                continue
+            s = get_cstr(fk.buf, it_regs, dn[0], 2)
+            if not s:
+                continue
+            dp = decode_pac_ptr(struct.unpack_from("<Q", fk.buf, seg.fileoff + o)[0], fk.base_va)
+            d1 = decode_pac_ptr(struct.unpack_from("<Q", fk.buf, seg.fileoff + o + 24)[0], fk.base_va)
+            if dp and d1 and dp[0] and d1[0]:
+                sysctl_nodes.append((s.decode(), dp[0], d1[0]))
+    if sysctl_nodes:
+        # Root sysctl__children is the common parent of top-level nodes ("kern", "vm", "vfs", "net", "hw")
+        from collections import Counter as _Counter
+        root_votes = _Counter(par for nm, par, _ in sysctl_nodes if nm in ("kern", "vm", "vfs", "net", "hw", "security"))
+        if root_votes:
+            root_list = root_votes.most_common(1)[0][0]
+            symbols.setdefault("_sysctl__children", root_list)
+            top_children = {nm: ch for nm, par, ch in sysctl_nodes if par == root_list}
+            for top_nm, top_ch in top_children.items():
+                symbols.setdefault(f"_sysctl__{top_nm}_children", top_ch)
+                for sub_nm, par, ch in sysctl_nodes:
+                    if par == top_ch:
+                        symbols.setdefault(f"_sysctl__{top_nm}_{sub_nm}_children", ch)
+
+    # 5. __NSConcreteGlobalBlock (dominant Block_literal_1 isa across __DATA_CONST/__DATA)
+    if "__NSConcreteGlobalBlock" not in symbols:
+        from collections import Counter as _Counter
+        gb_votes: _Counter[int] = _Counter()
+        for seg_nm in ("__DATA_CONST", "__DATA"):
+            seg = fk.segments_by_name[seg_nm]
+            for o in range(0, seg.filesize - 32, 8):
+                flags, res = struct.unpack_from("<II", fk.buf, seg.fileoff + o + 8)
+                if flags == 0x50000000 and res == 0:
+                    d0 = decode_pac_ptr(struct.unpack_from("<Q", fk.buf, seg.fileoff + o)[0], fk.base_va)
+                    d2 = decode_pac_ptr(struct.unpack_from("<Q", fk.buf, seg.fileoff + o + 16)[0], fk.base_va)
+                    if d0 and d2:
+                        gb_votes[d0[0]] += 1
+        if gb_votes and gb_votes.most_common(1)[0][1] >= 10:
+            symbols["__NSConcreteGlobalBlock"] = gb_votes.most_common(1)[0][0]
+
+    # 6. _PAGE_SHIFT_CONST from _initialize_screen (`adrp xR; ldr wR, [xR, #off]; cmp wR, #0xc`)
+    if "_PAGE_SHIFT_CONST" not in symbols and "_initialize_screen" in symbols:
+        i_is = symbols["_initialize_screen"]
+        iws = struct.unpack_from("<250I", fk.buf, ie[2] + (i_is - ie[0]))
+        for idx in range(2, len(iws)):
+            if (iws[idx] & 0xFFE0FC1F) == 0x7100301F:  # cmp wN, #0xc
+                refs = extract_data_refs(iws[idx - 2 : idx], i_is + (idx - 2) * 4)
+                if len(refs) == 1 and refs[0][0] == 3:  # 32-bit ldr
+                    symbols["_PAGE_SHIFT_CONST"] = refs[0][1]
+                    break
+
+    # 7. _rootvp from _VNOP_IOCTL (right after `movk wR, #0x4004, lsl #16` / DKIOCGET...)
+    if "_rootvp" not in symbols and "_VNOP_IOCTL" in symbols:
+        i_io = symbols["_VNOP_IOCTL"]
+        iws = struct.unpack_from("<80I", fk.buf, ie[2] + (i_io - ie[0]))
+        for idx, w in enumerate(iws):
+            if (w & 0xFFE00000) == 0x72A00000 and ((w >> 5) & 0xFFFF) == 0x4004:
+                refs = extract_data_refs(iws[idx : min(len(iws), idx + 10)], i_io + idx * 4)
+                for kind, tgt in refs:
+                    if kind == 4 and id_seg.vmaddr <= tgt < id_seg.vmaddr + id_seg.vmsize:
+                        symbols["_rootvp"] = tgt
+                        break
+                if "_rootvp" in symbols:
+                    break
+
+    # 8. _rootdev from _imageboot_mount_image (str wN, [_rootdev]; str xzr, [...]; bl _vfs_mountroot)
+    if "_rootdev" not in symbols and "_imageboot_mount_image" in symbols:
+        i_im = symbols["_imageboot_mount_image"]
+        iws = struct.unpack_from("<60I", fk.buf, ie[2] + (i_im - ie[0]))
+        refs = extract_data_refs(iws, i_im)
+        for idx, (kind, tgt) in enumerate(refs):
+            if kind == 3 and id_seg.vmaddr <= tgt < id_seg.vmaddr + id_seg.vmsize:
+                # Immediately followed by 64-bit ref to tgt+4 (rootvnode)
+                if idx + 1 < len(refs) and refs[idx + 1][0] == 4 and refs[idx + 1][1] == tgt + 4:
+                    symbols["_rootdev"] = tgt
+                    break
+
+    # 9. _kauth_cred_* & _kauth_getuid (iPadOS CONFIG_EXT_RESOLVER=0 uses compact stubs in kauth_cred range)
+    if "_kauth_guid_equal" in symbols and "_kauth_cred_issuser" in symbols:
+        lo_va, hi_va = symbols["_kauth_guid_equal"], symbols["_kauth_cred_issuser"]
+        i_code_kauth = [a for a in i_starts if lo_va < a < hi_va]
+        enoent_stub = None
+        for iv in i_code_kauth:
+            w0, w1 = struct.unpack_from("<2I", fk.buf, ie[2] + (iv - ie[0]))
+            if w0 == 0xB9401800 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x18]; ret
+                symbols.setdefault("_kauth_cred_getuid", iv)
+            elif w0 == 0xB9401C00 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x1c]; ret
+                symbols.setdefault("_kauth_cred_getruid", iv)
+            elif w0 == 0xB9402000 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x20]; ret
+                symbols.setdefault("_kauth_cred_getsvuid", iv)
+            elif w0 == 0xB9402800 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x28]; ret
+                symbols.setdefault("_kauth_cred_getgid", iv)
+            elif w0 == 0xB9406800 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x68]; ret
+                symbols.setdefault("_kauth_cred_getrgid", iv)
+            elif w0 == 0xB9406C00 and w1 == 0xD65F03C0:  # ldr w0, [x0, #0x6c]; ret
+                symbols.setdefault("_kauth_cred_getsvgid", iv)
+            elif w0 == 0x52977768 and w1 == 0x72B55548:  # mov w8, #0xbbbb; movk w8, #0xaaaa, lsl #16
+                symbols.setdefault("_kauth_cred_uid2guid", iv)
+            elif w0 == 0x52957DE8 and w1 == 0x72BDF9A8:  # mov w8, #0xabef; movk w8, #0xefcd, lsl #16
+                symbols.setdefault("_kauth_cred_gid2guid", iv)
+            elif w0 == 0x79404808 and (w1 & 0xFF00001F) == 0xB4000008:  # ldrh w8, [x0, #0x24]; cbz x8, ...
+                symbols.setdefault("_kauth_cred_ismember_gid", iv)
+            elif w0 == 0x52800040 and w1 == 0xD65F03C0 and enoent_stub is None:  # mov w0, #2 (ENOENT); ret
+                enoent_stub = iv
+        if enoent_stub is not None:
+            for nm in ("_kauth_cred_ntsid2uid", "_kauth_cred_ntsid2gid", "_kauth_cred_ntsid2guid", "_kauth_cred_guid2ntsid"):
+                symbols.setdefault(nm, enoent_stub)
+    if "_kauth_cred_issuser" in symbols and "_current_cached_proc_cred" in symbols:
+        lo_va, hi_va = symbols["_kauth_cred_issuser"], symbols["_current_cached_proc_cred"]
+        for iv in [a for a in i_starts if lo_va < a < hi_va]:
+            ws = struct.unpack_from("<8I", fk.buf, ie[2] + (iv - ie[0]))
+            if ws[4] == 0xF9400408:  # ldr x8, [x0, #8]
+                if ws[5] == 0xB9401800:  # ldr w0, [x8, #0x18] -> cr_uid
+                    symbols.setdefault("_kauth_getuid", iv)
+                elif ws[5] == 0xB9401C00:  # ldr w0, [x8, #0x1c] -> cr_ruid
+                    symbols.setdefault("_kauth_getruid", iv)
+                elif ws[5] == 0xB9402800:  # ldr w0, [x8, #0x28] -> cr_gid
+                    symbols.setdefault("_kauth_getgid", iv)
+                elif ws[5] == 0xB9406800:  # ldr w0, [x8, #0x68] -> cr_rgid
+                    symbols.setdefault("_kauth_getrgid", iv)
+
+    # 10. _sflt_register_internal (`mov w4, #1; b _sflt_register_common` in [_sflt_attach .. _sflt_unregister])
+    if "_sflt_register_internal" not in symbols and "_sflt_attach" in symbols and "_sflt_unregister" in symbols:
+        lo_va, hi_va = symbols["_sflt_attach"], symbols["_sflt_unregister"]
+        for iv in [a for a in i_starts if lo_va < a < hi_va]:
+            w0, w1 = struct.unpack_from("<2I", fk.buf, ie[2] + (iv - ie[0]))
+            if w0 == 0x52800024 and (w1 & 0xFC000000) == 0x14000000:  # mov w4, #1; b ...
+                symbols["_sflt_register_internal"] = iv
+                break
+
+    # 11. _os_variant_has_internal_diagnostics (`cmp x8, #0x30; cset w0, eq; ret` before _sysctl_sysctl_debug)
+    if "_os_variant_has_internal_diagnostics" not in symbols and "_sysctl_userspacerebootpurpose" in symbols and "_sysctl_sysctl_debug" in symbols:
+        lo_va, hi_va = symbols["_sysctl_userspacerebootpurpose"], symbols["_sysctl_sysctl_debug"]
+        for iv in [a for a in i_starts if lo_va < a < hi_va]:
+            ws = struct.unpack_from("<7I", fk.buf, ie[2] + (iv - ie[0]))
+            if ws[4] == 0xF100C11F and ws[5] == 0x1A9F17E0 and ws[6] == 0xD65F03C0:  # cmp x8, #0x30; cset w0, eq; ret
+                symbols["_os_variant_has_internal_diagnostics"] = iv
+                break
+
+    # 12. _set_vm_privilege (single-function gap between _thread_get_runtime_self and _thread_priority_floor_end,
+    # whose anchors may arrive via shared-kext stub_votes after match_module)
+    if "_set_vm_privilege" not in symbols and "_thread_get_runtime_self" in symbols and "_thread_priority_floor_end" in symbols:
+        lo_va, hi_va = symbols["_thread_get_runtime_self"], symbols["_thread_priority_floor_end"]
+        cands = [a for a in i_starts if lo_va < a < hi_va]
+        if len(cands) == 1:
+            symbols["_set_vm_privilege"] = cands[0]
+
+    # 13. _IOBSDMountChange (stub `ret` right after _IOBSDGetPlatformUUID before _IOCurrentTaskHasStringEntitlement)
+    if "_IOBSDMountChange" not in symbols and "_IOBSDGetPlatformUUID" in symbols and "_IOCurrentTaskHasStringEntitlement" in symbols:
+        lo_va, hi_va = symbols["_IOBSDGetPlatformUUID"], symbols["_IOCurrentTaskHasStringEntitlement"]
+        cands = [a for a in i_starts if lo_va < a < hi_va]
+        if len(cands) >= 1 and struct.unpack_from("<I", fk.buf, ie[2] + (cands[0] - ie[0]))[0] == 0xD65F03C0:
+            symbols["_IOBSDMountChange"] = cands[0]
 
     # Follow oid_parent of matched _sysctl__security_mac_* OIDs to recover _sysctl__security_mac_children
     if "_sysctl__security_mac_children" not in symbols:

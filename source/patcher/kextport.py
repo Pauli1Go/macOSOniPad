@@ -47,6 +47,7 @@ from patcher.symmap import (
 )
 
 PAGE_SIZE = 0x4000  # 16 KB arm64e kernel page size
+ADRP_ALIGN = 0x1000  # 4 KB alignment preserves ARM64 ADRP low-12-bit page offsets
 
 LC_SYMTAB = 0x2
 LC_DYSYMTAB = 0xB
@@ -73,15 +74,35 @@ VCALL_REF_KEXTS = (
     "IOUSBHostFamily",
     "IOHIDFamily",
     "IOReportFamily",
+    "IOStorageFamily",
+    "IONetworkingFamily",
+    "CoreAnalyticsFamily",
     "AppleMobileFileIntegrity",
     "IOCryptoAcceleratorFamily",
 )
 
-# Stock iPadOS SEP kexts whose personalities should be neutered when VP replacements are loaded
-SEP_REPLACEMENTS: dict[str, str] = {
+# Stock iPadOS kexts replaced by macOS ports (removed from _PrelinkInfoDictionary & LC_FILESET_ENTRY;
+# their __TEXT RO and __TEXT_EXEC ROX ranges are reclaimed as placement pools).
+KEXT_REPLACEMENTS: dict[str, str] = {
     "AppleVPCredentialManager": "com.apple.driver.AppleSEPCredentialManager",
     "AppleVPKeyStore": "com.apple.driver.AppleSEPKeyStore",
+    "Sandbox": "com.apple.security.sandbox",
 }
+SEP_REPLACEMENTS = KEXT_REPLACEMENTS  # backwards-compatible alias
+
+# Zero-dependent, unused stock iPadOS kexts on Wi-Fi J417 AP-only boot whose RO/ROX pools can
+# be reclaimed when porting the full macOS kext pack (verified 0 reverse deps & 0 external b/bl):
+#   - AppleConvergedIPCBBControl: cellular baseband control (416 KB ROX, absent on Wi-Fi J417)
+#   - ApplePearlSEPDriver: FaceID SEP driver (256 KB ROX, SEP unbooted on AP-only boot)
+EXTRA_RECLAIM_BIDS: tuple[str, ...] = (
+    "com.apple.driver.AppleConvergedIPCBBControl",
+    "com.apple.driver.ApplePearlSEPDriver",
+)
+
+# Filesystem kexts that lack OSBundleRequired=Local-Root in their macOS Info.plist (normally
+# loaded on-demand by kernelmanagerd) — mark Local-Root so XNU auto-starts them at boot in
+# MH_FILESET (matching HFS.kext) and registers their VFS entries immediately.
+AUTO_START_KEXTS: set[str] = {"exfat", "msdosfs", "smbfs"}
 
 
 def _align_up(val: int, align: int = PAGE_SIZE) -> int:
@@ -122,6 +143,7 @@ def _encode_pfmt8(base_va: int, target_va: int, auth: int, key: int, addr_div: i
 def _build_global_vcall_map(
     kdk_root: Path = KDK_DEFAULT_ROOT,
     kdk_kernel_name: str = "kernel.release.t8103",
+    fk: FilesetKernel | None = None,
 ) -> dict[tuple[int, int], set[int]]:
     """Build complete (mac_byte_off, div) -> {ipad_byte_off} from KDK kernel + shared kexts."""
     vmap: dict[tuple[int, int], set[int]] = defaultdict(set)
@@ -154,16 +176,36 @@ def _build_global_vcall_map(
                 nr += 1
 
     for kn in VCALL_REF_KEXTS:
-        kp = kdk_root / "Extensions" / f"{kn}.kext/Contents/MacOS/{kn}"
+        kdir = kdk_root / "Extensions" / f"{kn}.kext"
+        kp = kdir / "Contents/MacOS" / kn
         if not kp.is_file():
             continue
         try:
+            ip = plistlib.loads((kdir / "Contents/Info.plist").read_bytes())
+            bid = ip.get("CFBundleIdentifier", "")
             buf = _parse_macho_arm64e(kp)
             segs = _parse_segs(buf)
             _, binds, reb = parse_kext_chained_fixups(buf)
             nm_out = subprocess.check_output(["nm", "-arch", "arm64e", "-n", str(kp)], stderr=subprocess.DEVNULL).decode()
         except Exception:
             continue
+        # Ground-truth iPadOS vtable slot offsets for this shared kext (handles non-_RESERVED
+        # macOS-only virtual methods omitted on embedded, e.g. IOMedia::getContent 0x5e8 -> 0x5d8).
+        ipad_div_offs: dict[int, set[int]] = defaultdict(set)
+        if fk is not None and bid in fk.entries:
+            fdc = fk.entries[bid].segments.get("__DATA_CONST")
+            top_ex = fk.segments_by_name.get("__TEXT_EXEC")
+            if fdc is not None and top_ex is not None:
+                for o in range(0, fdc.filesize - 24, 8):
+                    q0, q1, q2 = struct.unpack_from("<QQQ", fk.buf, fdc.fileoff + o)
+                    if q0 == 0 and q1 == 0 and (q2 >> 63) == 1 and ((q2 >> 49) & 3) == 0:
+                        isl = read_vt(
+                            fk.buf, fdc.vmaddr, fdc.fileoff, fdc.filesize,
+                            top_ex.vmaddr, top_ex.vmsize, fk.base_va, fdc.vmaddr + o,
+                        )
+                        if len(isl) >= 2:
+                            for iidx, (idiv, _ifn) in enumerate(isl):
+                                ipad_div_offs[idiv].add(iidx * 8)
         dc = segs.get("__DATA_CONST")
         if not dc:
             continue
@@ -188,14 +230,26 @@ def _build_global_vcall_map(
                     if not auth or key != 0:
                         break
                     if "_RESERVED" not in bnm:
-                        vmap[((s - 2) * 8, div)].add(nr * 8)
+                        pred = nr * 8
+                        gt = ipad_div_offs.get(div)
+                        if gt and len(gt) == 1:
+                            gval = next(iter(gt))
+                            if abs(gval - pred) <= 0x40:
+                                pred = gval
+                        vmap[((s - 2) * 8, div)].add(pred)
                         nr += 1
                 elif sva in reb:
                     tgt, auth, key, _, div = reb[sva]
                     if not auth or key != 0:
                         break
                     if not any("_RESERVED" in n for n in va_nm.get(tgt, ())):
-                        vmap[((s - 2) * 8, div)].add(nr * 8)
+                        pred = nr * 8
+                        gt = ipad_div_offs.get(div)
+                        if gt and len(gt) == 1:
+                            gval = next(iter(gt))
+                            if abs(gval - pred) <= 0x40:
+                                pred = gval
+                        vmap[((s - 2) * 8, div)].add(pred)
                         nr += 1
                 else:
                     break
@@ -218,8 +272,10 @@ class PreparedKext:
     vtable_stripped_slots: set[int]  # orig_vas zeroed after stripping _RESERVED*
     vtable_remapped_fixups: dict[int, tuple]  # new_orig_va -> ('bind'|'rebase', payload)
     vcall_map: dict[tuple[int, int], int]  # unambiguous (mac_off, div) -> ipad_off
-    text_exec_size: int  # 16KB aligned __TEXT + __TEXT_EXEC
+    text_alloc_size: int  # 4KB aligned tight __TEXT size
+    exec_alloc_size: int  # 4KB aligned tight __TEXT_EXEC size
     data_dc_size: int  # 16KB aligned __DATA + __DATA_CONST
+    new_text_va: int = 0
     new_exec_va: int = 0
     new_data_va: int = 0
 
@@ -279,6 +335,8 @@ def _prepare_kext(
                 "_syncbag_entropy_get",
                 "_syncbag_entropy_bump",
                 "_get_session_uid",
+                "_match_iokit_registry_entry_byname",
+                "_hook_proc_notify_exec_complete",
             ):  # exported / external (or targeted stub)
                 exports[nm] = va
 
@@ -353,7 +411,29 @@ def _prepare_kext(
         if len(vs) == 1:
             unambig[k] = next(iter(vs))
 
-    text_exec_size = _align_up(e_seg[0] + e_seg[1])
+    # Compute tight 4KB-aligned __TEXT and __TEXT_EXEC bounds from actual section ends
+    t_used = ADRP_ALIGN
+    e_used = ADRP_ALIGN
+    ncmds_p = struct.unpack_from("<I", buf, 16)[0]
+    off_p = 32
+    for _ in range(ncmds_p):
+        cmd_p, csz_p = struct.unpack_from("<II", buf, off_p)
+        if cmd_p == LC_SEGMENT_64:
+            sn_p = buf[off_p + 8 : off_p + 24].rstrip(b"\x00").decode()
+            vm_p, _vs_p, _fo_p, _fs_p, _, _, ns_p, _ = struct.unpack_from("<QQQQIIII", buf, off_p + 24)
+            sp_p = off_p + 72
+            mx_p = 0
+            for _s in range(ns_p):
+                _, _, sa_p, ssz_p, _ = struct.unpack_from("<16s16sQQI", buf, sp_p)
+                mx_p = max(mx_p, (sa_p - vm_p) + ssz_p)
+                sp_p += 80
+            if sn_p == "__TEXT":
+                t_used = max(t_used, mx_p)
+            elif sn_p == "__TEXT_EXEC":
+                e_used = max(e_used, mx_p)
+        off_p += csz_p
+    text_alloc_size = min(t_seg[1], _align_up(t_used, ADRP_ALIGN))
+    exec_alloc_size = min(e_seg[1], _align_up(e_used, ADRP_ALIGN))
     data_dc_size = _align_up((dc_seg[0] - d_seg[0]) + dc_seg[1])
     return PreparedKext(
         name=name,
@@ -369,7 +449,8 @@ def _prepare_kext(
         vtable_stripped_slots=stripped_slots,
         vtable_remapped_fixups=remapped_fixups,
         vcall_map=unambig,
-        text_exec_size=text_exec_size,
+        text_alloc_size=text_alloc_size,
+        exec_alloc_size=exec_alloc_size,
         data_dc_size=data_dc_size,
     )
 
@@ -377,6 +458,8 @@ def _prepare_kext(
 def _rewrite_adrp_and_vcalls(
     code: bytearray,
     sect_orig_va: int,
+    e_orig_va: int,
+    new_text_va: int,
     new_exec_va: int,
     d_orig_va: int,
     d_orig_end: int,
@@ -384,7 +467,7 @@ def _rewrite_adrp_and_vcalls(
     vcall_map: dict[tuple[int, int], int],
     is_text: bool = True,
 ) -> tuple[int, int, int]:
-    """Relocate ADRP instructions targeting __DATA/__DATA_CONST and rewrite shifted C++ vcalls.
+    """Relocate ADRP instructions targeting __TEXT / __DATA / __DATA_CONST and rewrite shifted C++ vcalls.
 
     Returns (adrp_rewritten, vcalls_shifted, vcalls_same).
     """
@@ -393,29 +476,34 @@ def _rewrite_adrp_and_vcalls(
     adrp_cnt = 0
     for i, w in enumerate(words):
         orig_pc = sect_orig_va + i * 4
+        new_pc = new_exec_va + (orig_pc - e_orig_va)
         if (w & 0x9F000000) == 0x90000000:  # adrp
             rd = w & 0x1F
             imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
             if imm & (1 << 20):
                 imm -= 1 << 21
             tgt_page = (orig_pc & ~0xFFF) + (imm << 12)
-            if d_orig_va <= tgt_page < d_orig_end:
+            if 0 <= tgt_page < e_orig_va:
+                new_tgt_page = new_text_va + tgt_page
+                words[i] = _encode_adrp(new_pc, new_tgt_page, rd)
+                adrp_cnt += 1
+            elif d_orig_va <= tgt_page < d_orig_end:
                 new_tgt_page = new_data_va + (tgt_page - d_orig_va)
-                words[i] = _encode_adrp(new_exec_va + orig_pc, new_tgt_page, rd)
+                words[i] = _encode_adrp(new_pc, new_tgt_page, rd)
                 adrp_cnt += 1
         elif (w & 0x9F000000) == 0x10000000:  # adr
             imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
             if imm & (1 << 20):
                 imm -= 1 << 21
             tgt = orig_pc + imm
-            if d_orig_va <= tgt < d_orig_end:
+            if (0 <= tgt < e_orig_va) or (d_orig_va <= tgt < d_orig_end):
                 raise ValueError(f"Cross-segment ADR at {orig_pc:#x} -> {tgt:#x} not supported")
         elif (w & 0x3B000000) == 0x18000000:  # ldr literal
             imm = (w >> 5) & 0x7FFFF
             if imm & (1 << 18):
                 imm -= 1 << 19
             tgt = orig_pc + (imm << 2)
-            if d_orig_va <= tgt < d_orig_end:
+            if (0 <= tgt < e_orig_va) or (d_orig_va <= tgt < d_orig_end):
                 raise ValueError(f"Cross-segment LDR-literal at {orig_pc:#x} -> {tgt:#x} not supported")
 
     if not is_text:
@@ -596,8 +684,21 @@ def _rewrite_adrp_and_vcalls(
     return adrp_cnt, shifted, same
 
 
-def _emit_stub_cave(cave_va: int, data_stub_va: int) -> tuple[bytes, dict[str, int]]:
-    """Emit tiny ARM64e stub functions for macOS KPIs absent from iPadOS (CONFIG_CSR=0, AVP)."""
+def _encode_b(pc: int, target: int, link: bool = False) -> int:
+    delta = (target - pc) >> 2
+    if not (-(1 << 25) <= delta < (1 << 25)):
+        raise ValueError(f"B/BL out of range at {pc:#x} -> {target:#x}")
+    return (0x94000000 if link else 0x14000000) | (delta & 0x03FFFFFF)
+
+
+def _emit_stub_cave(
+    cave_va: int,
+    data_stub_va: int,
+    symbols: dict[str, int] | None = None,
+    sandbox_iokit_match_targets: tuple[int, int, int] | None = None,
+    sandbox_superclass_targets: tuple[int, int] | None = None,
+) -> tuple[bytes, dict[str, int]]:
+    """Emit tiny ARM64e stub functions for macOS KPIs absent from iPadOS (CONFIG_CSR=0, AVP, QUOTA=0, etc.)."""
     insns: list[int] = []
     syms: dict[str, int] = {}
 
@@ -626,6 +727,10 @@ def _emit_stub_cave(cave_va: int, data_stub_va: int) -> tuple[bytes, dict[str, i
         0xD2800000,  # mov x0, #0
         0xD65F03C0,  # ret
     ]
+    ret_enotsup = [
+        0x528005A0,  # mov w0, #45 (ENOTSUP)
+        0xD65F03C0,  # ret
+    ]
     for nm in (
         "__ZN28AppleVirtualPlatformIdentity19ProtocolMessageSendE11OSSharedPtrINS_15ProtocolMessageEERKNS_25ProtocolMessageDescriptorE",
         "__ZN28AppleVirtualPlatformIdentity21ProtocolMessageEncodeE36AppleVirtualPlatformMessageSubsystemjRKNS_25ProtocolMessageDescriptorEPKv",
@@ -642,6 +747,190 @@ def _emit_stub_cave(cave_va: int, data_stub_va: int) -> tuple[bytes, dict[str, i
         0x52800000,  # mov w0, #0
         0xD65F03C0,  # ret
     ])
+    # triggers.kext stubs (absent on iPadOS; smbfs only uses them for DFS referral/remount triggers)
+    add_fn("_trigger_new", ret_zero)
+    add_fn("_trigger_free", [0xD65F03C0])
+    add_fn("_SMBRemountServer", ret_enotsup)
+
+    # CONFIG_QUOTA=0 stubs for HFS.kext (all quota ops cleanly report disabled / ENOTSUP)
+    for nm in (
+        "_dqisinitialized", "_dqhashinit", "_dqfileinit", "_dqfileclose", "_dqflush",
+        "_dqlock", "_dqreclaim", "_dqrele", "_dqsync", "_dqsync_orphans", "_dqunlock", "_qf_put",
+    ):
+        add_fn(nm, ret_zero)
+    for nm in ("_dqfileopen", "_dqget", "_qf_get"):
+        add_fn(nm, ret_enotsup)
+
+    # Legacy BSD __MALLOC(size, type, flags) / __FREE(addr, type) for ALF.kext (compiled out on iPadOS).
+    # Stores 16-byte size header before returned buffer and delegates to _kalloc_ext / _kfree_ext on KHEAP_DEFAULT.
+    if symbols and "_kalloc_ext" in symbols and "_kfree_ext" in symbols and "_KHEAP_DEFAULT" in symbols:
+        kheap_va = symbols["_KHEAP_DEFAULT"]
+        kalloc_va = symbols["_kalloc_ext"]
+        kfree_va = symbols["_kfree_ext"]
+
+        # __MALLOC(x0=size, x1=type, x2=flags)
+        m_base = cave_va + len(insns) * 4
+        syms["__MALLOC"] = m_base
+        m_words = [
+            0xB4000220,  # +0x00: cbz x0, +0x44 (ret_null)
+            0xA9BE7BFD,  # +0x04: stp x29, x30, [sp, #-32]!
+            0xF9000BF3,  # +0x08: str x19, [sp, #16]
+            0x91004013,  # +0x0c: add x19, x0, #16
+            0x12000848,  # +0x10: and w8, w2, #7 (M_NOWAIT/M_ZERO -> Z_NOWAIT/Z_ZERO)
+            0x52820009,  # +0x14: mov w9, #0x1000
+            0x72A00089,  # +0x18: movk w9, #4, lsl #16 (0x41000 matching OSObject::operator new)
+            0x2A090102,  # +0x1c: orr w2, w8, w9
+            _encode_adrp(m_base + 0x20, kheap_va & ~0xFFF, 0),  # +0x20: adrp x0, _KHEAP_DEFAULT@page
+            0x91000000 | ((kheap_va & 0xFFF) << 10),           # +0x24: add x0, x0, #pageoff
+            0xAA1303E1,  # +0x28: mov x1, x19
+            0xD2800003,  # +0x2c: mov x3, #0
+            _encode_b(m_base + 0x30, kalloc_va, link=True),    # +0x30: bl _kalloc_ext
+            0xB4000060,  # +0x34: cbz x0, +0x0c (epil)
+            0xF9000013,  # +0x38: str x19, [x0]
+            0x91004000,  # +0x3c: add x0, x0, #16
+            0xF9400BF3,  # +0x40: ldr x19, [sp, #16]
+            0xA8C27BFD,  # +0x44: ldp x29, x30, [sp], #32
+            0xD65F03C0,  # +0x48: ret
+        ]
+        # Fix cbz x0 offset: from +0x00 to +0x48 is 18 insns -> imm19=18 -> 0xB4000240
+        m_words[0] = 0xB4000000 | (18 << 5) | 0
+        insns.extend(m_words)
+
+        # __FREE(x0=addr, x1=type)
+        f_base = cave_va + len(insns) * 4
+        syms["__FREE"] = f_base
+        f_words = [
+            0xB40000C0,  # +0x00: cbz x0, +0x18 (ret_done, 6 insns)
+            0xD1004001,  # +0x04: sub x1, x0, #16
+            0xF9400022,  # +0x08: ldr x2, [x1]
+            _encode_adrp(f_base + 0x0C, kheap_va & ~0xFFF, 0),  # +0x0c: adrp x0, _KHEAP_DEFAULT@page
+            0x91000000 | ((kheap_va & 0xFFF) << 10),           # +0x10: add x0, x0, #pageoff
+            _encode_b(f_base + 0x14, kfree_va, link=False),    # +0x14: b _kfree_ext
+            0xD65F03C0,  # +0x18: ret
+        ]
+        insns.extend(f_words)
+
+    # Sandbox _match_iokit_registry_entry_byname helper: on macOS AGXDeviceUserClient inherits from
+    # IOAccelDevice2 and AGXAccelerator from IOAccelerator, whereas on iPadOS AGXG11G they inherit
+    # from IOGPUDeviceUserClient / IOAcceleratorES (no "IOAccel" prefix). Alias "IOAccel*" / "IOAccelerator"
+    # patterns to also match "AGX*", "IOGPU*", and "IOAcceleratorES" so WindowServer & Metal apps work
+    # cleanly under native macOS Seatbelt profiles.
+    if sandbox_iokit_match_targets is not None and symbols and "_strncmp" in symbols:
+        va_ok, va_miss, va_match = sandbox_iokit_match_targets
+        strncmp_va = symbols["_strncmp"]
+        h_base = cave_va + len(insns) * 4
+        syms["__sandbox_iokit_match_hook"] = h_base
+
+        def _b_cond(cond: int, delta_insns: int) -> int:
+            return 0x54000000 | ((delta_insns & 0x7FFFF) << 5) | (cond & 0xF)
+
+        # Clean 39-insn hook (idx 36=cbz w0 -> va_ok, 37=b va_miss, 38=b va_match)
+        h_words = [
+            _encode_b(h_base + 0x00, strncmp_va, link=True),  #  0: bl _strncmp
+            0x35000000 | (5 << 5) | 0,                        #  1: cbnz w0, 6
+            0x35000000 | (3 << 5) | 19,                       #  2: cbnz w19, 5
+            0xF10036BF,                                       #  3: cmp x21, #13
+            _b_cond(0x0, 2),                                  #  4: b.eq 6
+            _encode_b(h_base + 0x14, va_ok, link=False),      #  5: b va_ok
+            0xF1001EBF,                                       #  6: cmp x21, #7
+            _b_cond(0x3, 29),                                 #  7: b.lo 36 (fallthrough)
+            0xB94002C8,                                       #  8: ldr w8, [x22]
+            0x5289E929,                                       #  9: mov w9, #0x4f49 ("IO")
+            0x72AC6829,                                       # 10: movk w9, #0x6341, lsl #16 ("Ac")
+            0x6B09011F,                                       # 11: cmp w8, w9
+            _b_cond(0x1, 24),                                 # 12: b.ne 36
+            0x79400AC8,                                       # 13: ldrh w8, [x22, #4] ("ce")
+            0x528CAC69,                                       # 14: mov w9, #0x6563
+            0x6B09011F,                                       # 15: cmp w8, w9
+            _b_cond(0x1, 20),                                 # 16: b.ne 36
+            0x39401AC8,                                       # 17: ldrb w8, [x22, #6] ('l')
+            0x7101B11F,                                       # 18: cmp w8, #0x6c
+            _b_cond(0x1, 17),                                 # 19: b.ne 36
+            0x34000000 | (18 << 5) | 0,                       # 20: cbz w0, 38 (ret_match)
+            0x79400308,                                       # 21: ldrh w8, [x24] ("AG")
+            0x5288E829,                                       # 22: mov w9, #0x4741
+            0x6B09011F,                                       # 23: cmp w8, w9
+            _b_cond(0x1, 4),                                  # 24: b.ne 28
+            0x39400B08,                                       # 25: ldrb w8, [x24, #2] ('X')
+            0x7101611F,                                       # 26: cmp w8, #0x58
+            _b_cond(0x0, 11),                                 # 27: b.eq 38 (ret_match)
+            0xB9400308,                                       # 28: ldr w8, [x24] ("IOGP")
+            0x5289E929,                                       # 29: mov w9, #0x4f49
+            0x72AA08E9,                                       # 30: movk w9, #0x5047, lsl #16
+            0x6B09011F,                                       # 31: cmp w8, w9
+            _b_cond(0x1, 4),                                  # 32: b.ne 36
+            0x39401308,                                       # 33: ldrb w8, [x24, #4] ('U')
+            0x7101551F,                                       # 34: cmp w8, #0x55
+            _b_cond(0x0, 3),                                  # 35: b.eq 38 (ret_match)
+            # idx 36 (fallthrough): if w0 == 0 -> va_ok, else -> va_miss
+            0x34000000 | (((-31) & 0x7FFFF) << 5) | 0,        # 36: cbz w0, 5 (b va_ok)
+            _encode_b(h_base + 37 * 4, va_miss, link=False),  # 37: b va_miss
+            _encode_b(h_base + 38 * 4, va_match, link=False), # 38: b va_match
+        ]
+        insns.extend(h_words)
+
+    # Sandbox match_superclasses() hook (used by ALL Seatbelt iokit-registry-entry-class*,
+    # iokit-user-client-class*, and iokit-connection filters): when an AGX* or IOGPU* class
+    # does not match directly, also test "IOAccelerator" (which matches both exact
+    # "IOAccelerator" and prefix "IOAccel" rules in WindowServer.sb and system.sb).
+    if sandbox_superclass_targets is not None and symbols and "__ZNK11OSMetaClass12getClassNameEv" in symbols:
+        va_next, va_matched = sandbox_superclass_targets
+        get_cn_va = symbols["__ZNK11OSMetaClass12getClassNameEv"]
+        s_base = cave_va + len(insns) * 4
+        syms["__sandbox_iokit_superclass_hook"] = s_base
+
+        def _b_cond_sc(cond: int, delta_insns: int) -> int:
+            return 0x54000000 | ((delta_insns & 0x7FFFF) << 5) | (cond & 0xF)
+
+        s_words = [
+            0x35000000 | (39 << 5) | 25,                             #  0: cbnz w25, 39 (.Lnext)
+            0xAA1603E0,                                              #  1: mov x0, x22
+            _encode_b(s_base + 2 * 4, get_cn_va, link=True),         #  2: bl OSMetaClass::getClassName
+            0xB4000000 | (36 << 5) | 0,                              #  3: cbz x0, 39 (.Lnext)
+            0x79400008,                                              #  4: ldrh w8, [x0]
+            0x5288E829,                                              #  5: mov w9, #0x4741 ("AG")
+            0x6B09011F,                                              #  6: cmp w8, w9
+            _b_cond_sc(0x1, 4),                                      #  7: b.ne 11 (.Lchk_iogpu)
+            0x39400808,                                              #  8: ldrb w8, [x0, #2] ('X')
+            0x7101611F,                                              #  9: cmp w8, #0x58
+            _b_cond_sc(0x0, 9),                                      # 10: b.eq 19 (.Lalias)
+            0xB9400008,                                              # 11: ldr w8, [x0]
+            0x5289E929,                                              # 12: mov w9, #0x4f49 ("IO")
+            0x72AA08E9,                                              # 13: movk w9, #0x5047, lsl #16 ("GP")
+            0x6B09011F,                                              # 14: cmp w8, w9
+            _b_cond_sc(0x1, 24),                                     # 15: b.ne 39 (.Lnext)
+            0x39401008,                                              # 16: ldrb w8, [x0, #4] ('U')
+            0x7101551F,                                              # 17: cmp w8, #0x55
+            _b_cond_sc(0x1, 21),                                     # 18: b.ne 39 (.Lnext)
+            # 19 (.Lalias): push "IOAccelerator\0\0\0" on stack and invoke match_fn
+            0xD289E928,                                              # 19: movz x8, #0x4f49 ("IO")
+            0xF2AC6828,                                              # 20: movk x8, #0x6341, lsl #16 ("Ac")
+            0xF2CCAC68,                                              # 21: movk x8, #0x6563, lsl #32 ("ce")
+            0xF2ECAD88,                                              # 22: movk x8, #0x656c, lsl #48 ("le")
+            0xD28C2E49,                                              # 23: movz x9, #0x6172 ("ra")
+            0xF2ADEE89,                                              # 24: movk x9, #0x6f74, lsl #16 ("to")
+            0xF2C00E49,                                              # 25: movk x9, #0x0072, lsl #32 ("r\0")
+            0xA9BF27E8,                                              # 26: stp x8, x9, [sp, #-16]!
+            0xAA1803E0,                                              # 27: mov x0, x24 (bool *matched)
+            0xAA1703E1,                                              # 28: mov x1, x23 (profile)
+            0xAA1503E2,                                              # 29: mov x2, x21 (filter_context)
+            0xAA1403E3,                                              # 30: mov x3, x20 (pattern_id)
+            0x910003E4,                                              # 31: mov x4, sp ("IOAccelerator")
+            0xD28001A5,                                              # 32: mov x5, #13
+            0xD28DD631,                                              # 33: mov x17, #0x6eb1
+            0xD73F0A71,                                              # 34: blraa x19, x17
+            0x910043FF,                                              # 35: add sp, sp, #16
+            0x35000000 | (3 << 5) | 0,                               # 36: cbnz w0, 39 (.Lnext)
+            0x39400308,                                              # 37: ldrb w8, [x24]
+            0x37000000 | (3 << 5) | 8,                               # 38: tbnz w8, #0, 41 (.Lmatched)
+            # 39 (.Lnext)
+            0xAA1603E0,                                              # 39: mov x0, x22
+            _encode_b(s_base + 40 * 4, va_next, link=False),         # 40: b va_next (+0x80)
+            # 41 (.Lmatched)
+            _encode_b(s_base + 41 * 4, va_matched, link=False),      # 41: b va_matched (+0x90)
+        ]
+        insns.extend(s_words)
+
     # AppleVirtualPlatformSealedRegisters::metaClassE -> zero slot in data_stub_va
     syms["__ZN35AppleVirtualPlatformSealedRegisters9metaClassE"] = data_stub_va
     # iPadOS AppleImage4 is compiled with IMAGE4_TARGET_EMBEDDED and omits these 3 descriptor
@@ -650,18 +939,24 @@ def _emit_stub_cave(cave_va: int, data_stub_va: int) -> tuple[bytes, dict[str, i
     syms["__image4_coprocessor_ap"] = data_stub_va + 0x40
     syms["__image4_coprocessor_cryptex1"] = data_stub_va + 0x80
     syms["__image4_trust_evaluation_sign"] = data_stub_va + 0xC0
+    # macOS Sandbox.kext _audio_active flag (uint32_t, 0 when idle)
+    syms["_audio_active"] = data_stub_va + 0x100
     return struct.pack(f"<{len(insns)}I", *insns), syms
 
 
 def _rewrite_inner_macho_header(
     raw_buf: bytes,
+    new_text_va: int,
+    text_alloc_size: int,
     new_exec_va: int,
+    exec_alloc_size: int,
     new_data_va: int,
     base_va: int,
     linkedit_vm: int,
     linkedit_vs: int,
     linkedit_fo: int,
     linkedit_fs: int,
+    e_orig_va: int,
     d_orig_va: int,
 ) -> bytes:
     """Build a relocated MH_KEXT_BUNDLE header compatible with MH_FILESET LC_FILESET_ENTRY."""
@@ -679,19 +974,27 @@ def _rewrite_inner_macho_header(
                 struct.pack_into("<QQQQIIII", chunk, 24, linkedit_vm, linkedit_vs, linkedit_fo, linkedit_fs, 1, 1, 0, 0)
                 chunk = chunk[:72]
             else:
-                if sn in ("__TEXT", "__TEXT_EXEC"):
-                    delta = new_exec_va - 0
-                    new_vm = vm + delta
+                if sn == "__TEXT":
+                    delta = new_text_va - 0
+                    new_vm = new_text_va
+                    new_vs = text_alloc_size
                     new_fo = new_vm - base_va
-                    new_fs = vs
+                    new_fs = text_alloc_size
+                elif sn == "__TEXT_EXEC":
+                    delta = new_exec_va - e_orig_va
+                    new_vm = new_exec_va
+                    new_vs = exec_alloc_size
+                    new_fo = new_vm - base_va
+                    new_fs = exec_alloc_size
                 elif sn in ("__DATA", "__DATA_CONST"):
                     delta = new_data_va - d_orig_va
                     new_vm = vm + delta
+                    new_vs = vs
                     new_fo = new_vm - base_va
                     new_fs = vs
                 else:
                     raise ValueError(f"Unexpected segment {sn!r} in KDK kext")
-                struct.pack_into("<QQQQ", chunk, 24, new_vm, vs, new_fo, new_fs)
+                struct.pack_into("<QQQQ", chunk, 24, new_vm, new_vs, new_fo, new_fs)
                 soff = 72
                 for _s in range(ns):
                     s_addr, s_sz, s_off = struct.unpack_from("<QQI", chunk, soff + 32)
@@ -913,7 +1216,7 @@ def port_kexts(
                         print(f"[kextport] corrected __ZN9IOServiceC1Ev: {c2_va:#x} (C2) -> {c1_hits[0]:#x}")
                     symbols["__ZN9IOServiceC1Ev"] = c1_hits[0]
 
-    global_vcall_map = _build_global_vcall_map(kdk_root)
+    global_vcall_map = _build_global_vcall_map(kdk_root, fk=fk)
     # Pre-collect all exported symbols (including _RESERVED*) across the ported batch so
     # _prepare_kext keeps _RESERVED* vtable slots inherited from a ported base class.
     ported_exports: set[str] = set()
@@ -946,33 +1249,135 @@ def port_kexts(
     if s_pi.vmaddr != s_exec.vmaddr + s_exec.vmsize or s_data.vmaddr != s_pi.vmaddr + s_pi.vmsize:
         raise ValueError("Unexpected stock segment layout (expected __TEXT_EXEC | __PRELINK_INFO | __DATA)")
 
-    # Reserve 16 KB at the start of vacated __PRELINK_INFO for stub cave + 16 KB in __DATA for stub slots
+    # Reserve 4 KB at the start of vacated __PRELINK_INFO for stub cave + 16 KB in __DATA for stub slots
     stub_exec_va = s_pi.vmaddr
-    stub_exec_sz = PAGE_SIZE
+    stub_exec_sz = ADRP_ALIGN
     stub_data_va = s_link.vmaddr  # start of expanded __DATA
     stub_data_sz = PAGE_SIZE
 
-    cur_exec_va = stub_exec_va + stub_exec_sz
+    def _align_down(val: int, align: int = ADRP_ALIGN) -> int:
+        return val & ~(align - 1)
+
+    def _build_pools(reclaim_bids: list[str]) -> tuple[list[list], list[list]]:
+        ro_p: list[list] = []
+        rox_p: list[list] = [["__PRELINK_INFO_tail", stub_exec_va + stub_exec_sz, s_pi.vmsize - stub_exec_sz]]
+        for bid in reclaim_bids:
+            ent = fk.entries.get(bid)
+            if ent is None:
+                continue
+            tseg = ent.segments.get("__TEXT")
+            eseg = ent.segments.get("__TEXT_EXEC")
+            if tseg is not None:
+                lo, hi = _align_up(tseg.vmaddr, ADRP_ALIGN), _align_down(tseg.vmaddr + tseg.vmsize, ADRP_ALIGN)
+                if hi > lo:
+                    ro_p.append([f"{bid}.__TEXT", lo, hi - lo])
+            if eseg is not None:
+                lo, hi = _align_up(eseg.vmaddr, ADRP_ALIGN), _align_down(eseg.vmaddr + eseg.vmsize, ADRP_ALIGN)
+                if hi > lo:
+                    rox_p.append([f"{bid}.__TEXT_EXEC", lo, hi - lo])
+        return ro_p, rox_p
+
+    def _try_pack(reclaim_bids: list[str]) -> tuple[dict[str, tuple[int, int]] | None, list[list], list[list]]:
+        ro_p, rox_p = _build_pools(reclaim_bids)
+        ro_rem = [list(p) for p in ro_p]
+        rox_rem = [list(p) for p in rox_p]
+        placed_t: dict[str, int] = {}
+        placed_e: dict[str, int] = {}
+        # First-Fit Decreasing for __TEXT_EXEC across ROX pools (tightest resource)
+        for pk in sorted(prepared, key=lambda p: -p.exec_alloc_size):
+            for pool in rox_rem:
+                if pool[2] >= pk.exec_alloc_size:
+                    placed_e[pk.name] = pool[1]
+                    pool[1] += pk.exec_alloc_size
+                    pool[2] -= pk.exec_alloc_size
+                    break
+            else:
+                return None, ro_p, rox_p
+        # First-Fit Decreasing for __TEXT across RO pools (fallback to spare ROX pools if no RO pool)
+        for pk in sorted(prepared, key=lambda p: -p.text_alloc_size):
+            for pool in ro_rem + rox_rem:
+                if pool[2] >= pk.text_alloc_size:
+                    placed_t[pk.name] = pool[1]
+                    pool[1] += pk.text_alloc_size
+                    pool[2] -= pk.text_alloc_size
+                    break
+            else:
+                return None, ro_p, rox_p
+        return {pk.name: (placed_t[pk.name], placed_e[pk.name]) for pk in prepared}, ro_p, rox_p
+
+    reclaim_bids: list[str] = sorted({KEXT_REPLACEMENTS[pk.name] for pk in prepared if pk.name in KEXT_REPLACEMENTS and KEXT_REPLACEMENTS[pk.name] in fk.entries})
+    packed, ro_pools, rox_pools = _try_pack(reclaim_bids)
+    if packed is None:
+        for extra_bid in EXTRA_RECLAIM_BIDS:
+            if extra_bid in fk.entries and extra_bid not in reclaim_bids:
+                reclaim_bids.append(extra_bid)
+                packed, ro_pools, rox_pools = _try_pack(reclaim_bids)
+                if packed is not None:
+                    break
+    if packed is None:
+        tot_t = sum(pk.text_alloc_size for pk in prepared)
+        tot_e = sum(pk.exec_alloc_size for pk in prepared)
+        raise ValueError(
+            f"Ported kexts TEXT ({tot_t:#x}) + EXEC ({tot_e:#x}) could not fit in RO/ROX pools "
+            f"(ro={sum(p[2] for p in ro_pools):#x}, rox={sum(p[2] for p in rox_pools):#x})"
+        )
+
     cur_data_va = stub_data_va + stub_data_sz
     for pk in prepared:
-        pk.new_exec_va = cur_exec_va
+        pk.new_text_va, pk.new_exec_va = packed[pk.name]
         pk.new_data_va = cur_data_va
-        cur_exec_va += pk.text_exec_size
         cur_data_va += pk.data_dc_size
 
-    exec_used = cur_exec_va - s_pi.vmaddr
-    if exec_used > s_pi.vmsize:
-        raise ValueError(f"Ported kexts TEXT+EXEC ({exec_used:#x}) exceed vacated __PRELINK_INFO ({s_pi.vmsize:#x})")
+    exec_used = stub_exec_sz + sum(pk.exec_alloc_size for pk in prepared)
+    text_used = sum(pk.text_alloc_size for pk in prepared)
     data_grow = cur_data_va - s_link.vmaddr
 
+    # Check if Sandbox is in prepared so we can emit IOKit class alias hooks in stub cave
+    sb_iokit_targets: tuple[int, int, int] | None = None
+    sb_superclass_targets: tuple[int, int] | None = None
+    sb_ms_hook_orig: int | None = None
+    sb_pk = next((p for p in prepared if p.name == "Sandbox"), None)
+    if sb_pk is not None:
+        sb_e_vm, _sb_e_vs, sb_e_fo, _sb_e_fs = sb_pk.segs["__TEXT_EXEC"]
+        if "_match_iokit_registry_entry_byname" in sb_pk.exports:
+            sb_mi_orig = sb_pk.exports["_match_iokit_registry_entry_byname"]
+            sb_mi_va = sb_pk.new_exec_va + (sb_mi_orig - sb_e_vm)
+            sb_iokit_targets = (sb_mi_va + 0x84, sb_mi_va + 0xA8, sb_mi_va + 0xBC)
+            # Locate static match_superclasses() immediately preceding _match_iokit_registry_entry_byname:
+            # pattern: `mov x17, #0x6eb1` (0xD28DD631), `blraa x19, x17` (0xD73F0A71), ..., +0x14: `mov x0, x22` (0xAA1603E0)
+            mi_fo = sb_e_fo + (sb_mi_orig - sb_e_vm)
+            for back in range(0x10, 0x100, 4):
+                w0, w1 = struct.unpack_from("<II", sb_pk.raw_buf, mi_fo - back)
+                if w0 == 0xD28DD631 and w1 == 0xD73F0A71:
+                    w_mov = struct.unpack_from("<I", sb_pk.raw_buf, mi_fo - back + 0x18)[0]
+                    w_m0 = struct.unpack_from("<I", sb_pk.raw_buf, mi_fo - back + 0x2C)[0]
+                    if w_mov == 0xAA1603E0 and w_m0 == 0x52800019:  # mov x0, x22 ... mov w25, #0
+                        sb_ms_hook_orig = sb_mi_orig - back + 0x18
+                        sb_ms_hook_va = sb_pk.new_exec_va + (sb_ms_hook_orig - sb_e_vm)
+                        sb_superclass_targets = (sb_ms_hook_va + 0x04, sb_ms_hook_va + 0x14)
+                        break
+            if sb_superclass_targets is None:
+                raise LookupError("Sandbox: could not locate match_superclasses() before _match_iokit_registry_entry_byname")
+
     # Emit stub cave & register stub symbols + cross-kext exports
-    stub_code, stub_syms = _emit_stub_cave(stub_exec_va, stub_data_va)
+    stub_code, stub_syms = _emit_stub_cave(
+        stub_exec_va,
+        stub_data_va,
+        symbols=symbols,
+        sandbox_iokit_match_targets=sb_iokit_targets,
+        sandbox_superclass_targets=sb_superclass_targets,
+    )
+    if len(stub_code) > stub_exec_sz:
+        raise ValueError(f"Stub cave ({len(stub_code):#x}) exceeds reserved {stub_exec_sz:#x}")
     symbols.update(stub_syms)
     for pk in prepared:
+        e_orig = pk.segs["__TEXT_EXEC"][0]
         d_orig = pk.segs["__DATA"][0]
         for nm, orig_va in pk.exports.items():
-            if orig_va < d_orig:
-                symbols[nm] = pk.new_exec_va + orig_va
+            if orig_va < e_orig:
+                symbols[nm] = pk.new_text_va + orig_va
+            elif orig_va < d_orig:
+                symbols[nm] = pk.new_exec_va + (orig_va - e_orig)
             else:
                 symbols[nm] = pk.new_data_va + (orig_va - d_orig)
 
@@ -998,18 +1403,17 @@ def port_kexts(
 
     pl = plistlib.loads(old_pi_bytes.rstrip(b"\x00"))
     pl_list: list[dict] = pl["_PrelinkInfoDictionary"]
-    # Drop competing SEP kexts from _PrelinkInfoDictionary when VP replacements are loaded.
+    # Drop replaced & reclaimed stock kexts from _PrelinkInfoDictionary (and LC_FILESET_ENTRY below).
     # On iPadOS (!XNU_TARGET_OS_OSX), OSMetaClass::postModLoad panics on duplicate class names
-    # (e.g. AppleSEPKeyStore vs AppleVPKeyStore share all 5 AppleKeyStore* classes); neutering
-    # IOProviderClass alone still runs the stock kext's __mod_init_func. Both have 0 dependents.
-    neuter_bids = {SEP_REPLACEMENTS[pk.name] for pk in prepared if pk.name in SEP_REPLACEMENTS}
+    # (e.g. AppleSEPKeyStore vs AppleVPKeyStore) and duplicate MAC policies (stock vs macOS Sandbox).
+    neuter_bids = set(reclaim_bids)
     if neuter_bids:
         kept = []
         for d in pl_list:
             bid = d.get("CFBundleIdentifier")
             if bid in neuter_bids:
                 if verbose:
-                    print(f"[kextport] removed competing {bid} from _PrelinkInfoDictionary")
+                    print(f"[kextport] removed replaced/reclaimed {bid} from _PrelinkInfoDictionary")
                 continue
             kept.append(d)
         pl["_PrelinkInfoDictionary"] = kept
@@ -1023,14 +1427,16 @@ def port_kexts(
         kmod_va = pk.new_data_va + (pk.kmod_info_orig_va - d_orig)
         entry_dict = dict(pk.info_plist)
         entry_dict["_PrelinkBundlePath"] = f"/System/Library/Extensions/{pk.name}.kext"
-        entry_dict["_PrelinkExecutableLoadAddr"] = _u64_to_s64(pk.new_exec_va)
-        entry_dict["_PrelinkExecutableSourceAddr"] = _u64_to_s64(pk.new_exec_va)
+        entry_dict["_PrelinkExecutableLoadAddr"] = _u64_to_s64(pk.new_text_va)
+        entry_dict["_PrelinkExecutableSourceAddr"] = _u64_to_s64(pk.new_text_va)
         entry_dict["_PrelinkExecutableRelativePath"] = pk.info_plist["CFBundleExecutable"]
-        entry_dict["_PrelinkExecutableSize"] = int(pk.text_exec_size + pk.data_dc_size)
+        entry_dict["_PrelinkExecutableSize"] = int(pk.text_alloc_size + pk.exec_alloc_size + pk.data_dc_size)
         entry_dict["_PrelinkKmodInfo"] = _u64_to_s64(kmod_va)
         entry_dict["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
-        # Strip stubbed-out dependencies (e.g. AppleVirtualPlatform, IOHIDSystem) absent from
-        # stock __PRELINK_INFO so OSKext::resolveDependencies starts the kext cleanly.
+        if pk.name in AUTO_START_KEXTS:
+            entry_dict["OSBundleRequired"] = "Local-Root"
+        # Strip stubbed-out dependencies (e.g. AppleVirtualPlatform, IOHIDSystem, triggers) absent
+        # from stock __PRELINK_INFO so OSKext::resolveDependencies starts the kext cleanly.
         libs = entry_dict.get("OSBundleLibraries")
         if isinstance(libs, dict):
             entry_dict["OSBundleLibraries"] = {k: v for k, v in libs.items() if k in present_bids}
@@ -1081,8 +1487,12 @@ def port_kexts(
     # Allocate new buffer: [0..s_link.fileoff] + [data_grow] + [__PRELINK_INFO] + [__LINKEDIT]
     new_buf = bytearray(new_link_fo + s_link.filesize)
     new_buf[: s_link.fileoff] = fk.buf[: s_link.fileoff]
-    # Zero vacated __PRELINK_INFO region (now tail of __TEXT_EXEC)
+    # Zero vacated __PRELINK_INFO region (now tail of __TEXT_EXEC) and reclaimed RO/ROX pools
     new_buf[s_pi.fileoff : s_pi.fileoff + s_pi.filesize] = b"\x00" * s_pi.filesize
+    for _pnm, p_va, p_sz in ro_pools + rox_pools:
+        if p_va != stub_exec_va + stub_exec_sz:
+            p_fo = p_va - base_va
+            new_buf[p_fo : p_fo + p_sz] = b"\x00" * p_sz
     # Write stub cave
     stub_fo = s_pi.fileoff
     new_buf[stub_fo : stub_fo + len(stub_code)] = stub_code
@@ -1101,20 +1511,22 @@ def port_kexts(
         dc_vm, dc_vs, dc_fo, dc_fs = pk.segs["__DATA_CONST"]
         d_end = dc_vm + dc_vs
 
+        dst_text_fo = pk.new_text_va - base_va
         dst_exec_fo = pk.new_exec_va - base_va
         dst_data_fo = pk.new_data_va - base_va
 
-        # Copy __TEXT
-        new_buf[dst_exec_fo : dst_exec_fo + t_fs] = pk.raw_buf[t_fo : t_fo + t_fs]
-        # Overwrite inner Mach-O header
+        # Copy __TEXT (tight 4KB-aligned slice) & overwrite inner Mach-O header
+        t_copy = min(t_fs, pk.text_alloc_size)
+        new_buf[dst_text_fo : dst_text_fo + t_copy] = pk.raw_buf[t_fo : t_fo + t_copy]
         rel_hdr = _rewrite_inner_macho_header(
-            pk.raw_buf, pk.new_exec_va, pk.new_data_va, base_va,
-            new_link_vm, s_link.vmsize, new_link_fo, s_link.filesize, d_vm,
+            pk.raw_buf, pk.new_text_va, pk.text_alloc_size, pk.new_exec_va, pk.exec_alloc_size,
+            pk.new_data_va, base_va, new_link_vm, s_link.vmsize, new_link_fo, s_link.filesize, e_vm, d_vm,
         )
-        new_buf[dst_exec_fo : dst_exec_fo + len(rel_hdr)] = rel_hdr
+        new_buf[dst_text_fo : dst_text_fo + len(rel_hdr)] = rel_hdr
 
         # Copy & relocate __TEXT_EXEC section by section
-        new_buf[dst_exec_fo + e_vm : dst_exec_fo + e_vm + e_fs] = pk.raw_buf[e_fo : e_fo + e_fs]
+        e_copy = min(e_fs, pk.exec_alloc_size)
+        new_buf[dst_exec_fo : dst_exec_fo + e_copy] = pk.raw_buf[e_fo : e_fo + e_copy]
         ncmds = struct.unpack_from("<I", pk.raw_buf, 16)[0]
         off = 32
         tot_adrp = tot_sh = tot_same = 0
@@ -1131,10 +1543,12 @@ def port_kexts(
                         if s_sz > 0 and s_fo > 0:
                             chunk = bytearray(pk.raw_buf[s_fo : s_fo + s_sz])
                             a, sh, sm = _rewrite_adrp_and_vcalls(
-                                chunk, s_addr, pk.new_exec_va, d_vm, d_end, pk.new_data_va,
+                                chunk, s_addr, e_vm, pk.new_text_va, pk.new_exec_va,
+                                d_vm, d_end, pk.new_data_va,
                                 pk.vcall_map, is_text=(scn_s not in ("__auth_stubs", "__stubs")),
                             )
-                            new_buf[dst_exec_fo + s_addr : dst_exec_fo + s_addr + s_sz] = chunk
+                            rel_s = s_addr - e_vm
+                            new_buf[dst_exec_fo + rel_s : dst_exec_fo + rel_s + s_sz] = chunk
                             tot_adrp += a
                             tot_sh += sh
                             tot_same += sm
@@ -1153,34 +1567,101 @@ def port_kexts(
         #      mark xART unsupported/disabled via Apple's own `_sepos_get_xart_with_gigalocker`
         #      and `_xart_is_disabled`, and return kIOReturnUnsupported from the 4 `_xart_*_call`
         #      wrappers (which otherwise call callPlatformFunction(..., waitForFunction=true)).
+        if pk.name == "Sandbox":
+            # 1a) Hook _match_iokit_registry_entry_byname+0x80 (`bl _strncmp`) for IOKit sandbox extensions
+            if "_match_iokit_registry_entry_byname" in pk.exports and "__sandbox_iokit_match_hook" in symbols:
+                mi_orig = pk.exports["_match_iokit_registry_entry_byname"]
+                mi_bl_va = pk.new_exec_va + (mi_orig - e_vm) + 0x80
+                mi_bl_fo = dst_exec_fo + (mi_orig - e_vm) + 0x80
+                w_bl = struct.unpack_from("<I", new_buf, mi_bl_fo)[0]
+                if (w_bl & 0xFC000000) != 0x94000000:
+                    raise LookupError(f"Sandbox: expected `bl _strncmp` at _match_iokit_registry_entry_byname+0x80, got {w_bl:#010x}")
+                struct.pack_into("<I", new_buf, mi_bl_fo, _encode_b(mi_bl_va, symbols["__sandbox_iokit_match_hook"], link=False))
+                if verbose:
+                    print(f"[kextport] Sandbox: hooked _match_iokit_registry_entry_byname+0x80 -> {symbols['__sandbox_iokit_match_hook']:#x} (IOAccel -> AGX/IOGPU ext alias)")
+            # 1b) Hook match_superclasses+0x7c (`mov x0, x22`) for ALL Seatbelt IOKit class filters
+            if sb_ms_hook_orig is not None and "__sandbox_iokit_superclass_hook" in symbols:
+                ms_hook_va = pk.new_exec_va + (sb_ms_hook_orig - e_vm)
+                ms_hook_fo = dst_exec_fo + (sb_ms_hook_orig - e_vm)
+                w_mov = struct.unpack_from("<I", new_buf, ms_hook_fo)[0]
+                if w_mov != 0xAA1603E0:
+                    raise LookupError(f"Sandbox: expected `mov x0, x22` at match_superclasses hook, got {w_mov:#010x}")
+                struct.pack_into("<I", new_buf, ms_hook_fo, _encode_b(ms_hook_va, symbols["__sandbox_iokit_superclass_hook"], link=False))
+                if verbose:
+                    print(f"[kextport] Sandbox: hooked match_superclasses @ {ms_hook_va:#x} -> {symbols['__sandbox_iokit_superclass_hook']:#x} (AGX/IOGPU -> IOAccelerator filter alias)")
+            # 2) In _hook_proc_notify_exec_complete, don't kill PLATFORM_DRIVERKIT dexts if launched
+            #    without a pre-assigned sandbox profile (matches iPadOS IOUserServer dext launch).
+            if "_hook_proc_notify_exec_complete" in pk.exports:
+                ne_fo = dst_exec_fo + (pk.exports["_hook_proc_notify_exec_complete"] - e_vm)
+                patched_dk = False
+                for i in range(0x10, 0x40):
+                    w0, w1 = struct.unpack_from("<II", new_buf, ne_fo + i * 4)
+                    if w0 == 0x7100281F and (w1 & 0xFF00001F) == 0x54000001:  # cmp w0, #0xa; b.ne target
+                        imm19 = (w1 >> 5) & 0x7FFFF
+                        if imm19 & (1 << 18):
+                            imm19 -= 1 << 19
+                        struct.pack_into("<I", new_buf, ne_fo + (i + 1) * 4, 0x14000000 | (imm19 & 0x03FFFFFF))
+                        patched_dk = True
+                        if verbose:
+                            print(f"[kextport] Sandbox: patched _hook_proc_notify_exec_complete+{(i+1)*4:#x} (skip unsandboxed DriverKit kill)")
+                        break
+                if not patched_dk:
+                    raise LookupError("Sandbox: could not locate `cmp w0, #0xa; b.ne` in _hook_proc_notify_exec_complete")
+            # 3) In _hook_cred_label_update_execve, bypass com.apple.dext profile assignment for
+            #    PLATFORM_DRIVERKIT (jump to the clean unsandboxed label-clear epilogue) so dyld
+            #    can map the DriverKit shared cache from our grafted SystemCryptex (os.dmg).
+            dk_exec_hits: list[tuple[int, int]] = []
+            for off in range(0, e_copy - 0x200, 4):
+                w0, w1, w2, w3 = struct.unpack_from("<IIII", new_buf, dst_exec_fo + off)
+                # cmp w0, #0xa; b.ne +0x98; ldr x21, [sp, #0x30]; cbz x21, ...
+                if (
+                    w0 == 0x7100281F
+                    and (w1 & 0xFF00001F) == 0x54000001
+                    and w2 == 0xF9401BF5
+                    and (w3 & 0xFF00001F) == 0xB4000015
+                ):
+                    for fwd in range(off + 0x80, off + 0x200, 4):
+                        if struct.unpack_from("<I", new_buf, dst_exec_fo + fwd)[0] == 0xF8478E90:  # ldr x16, [x20, #0x78]!
+                            dk_exec_hits.append((off + 8, fwd))
+                            break
+            if len(dk_exec_hits) != 1:
+                raise LookupError(f"Sandbox: expected 1 PLATFORM_DRIVERKIT execve site, got {len(dk_exec_hits)}")
+            b_off, clr_off = dk_exec_hits[0]
+            delta = (clr_off - b_off) >> 2
+            struct.pack_into("<I", new_buf, dst_exec_fo + b_off, 0x14000000 | (delta & 0x03FFFFFF))
+            if verbose:
+                print(f"[kextport] Sandbox: patched _hook_cred_label_update_execve @ {pk.new_exec_va + b_off:#x} -> {pk.new_exec_va + clr_off:#x} (allow DriverKit unsandboxed exec)")
+
         if pk.name == "AppleVPKeyStore":
+            def _vpks_fo(sym_nm: str) -> int:
+                return dst_exec_fo + (pk.exports[sym_nm] - e_vm)
             if "_sealed_hashes_measure_cryptex" in pk.exports:
-                shmc_fo = dst_exec_fo + pk.exports["_sealed_hashes_measure_cryptex"]
+                shmc_fo = _vpks_fo("_sealed_hashes_measure_cryptex")
                 struct.pack_into("<III", new_buf, shmc_fo, 0xD503245F, 0x52800000, 0xD65F03C0)  # bti c; mov w0, #0; ret
             if "_sepos_get_xart_with_gigalocker" in pk.exports:
-                fo_x = dst_exec_fo + pk.exports["_sepos_get_xart_with_gigalocker"]
+                fo_x = _vpks_fo("_sepos_get_xart_with_gigalocker")
                 struct.pack_into("<III", new_buf, fo_x, 0xD503245F, 0x52800000, 0xD65F03C0)  # bti c; mov w0, #0; ret
             if "_xart_is_disabled" in pk.exports:
-                fo_x = dst_exec_fo + pk.exports["_xart_is_disabled"]
+                fo_x = _vpks_fo("_xart_is_disabled")
                 struct.pack_into("<III", new_buf, fo_x, 0xD503245F, 0x52800020, 0xD65F03C0)  # bti c; mov w0, #1; ret
             for xnm in ("_xart_seed_call", "_xart_seed_storage_call", "_xart_seed_status_call", "_xart_locker_call"):
                 if xnm in pk.exports:
-                    fo_x = dst_exec_fo + pk.exports[xnm]
+                    fo_x = _vpks_fo(xnm)
                     struct.pack_into("<IIII", new_buf, fo_x, 0xD503245F, 0x528058E0, 0x72BC0000, 0xD65F03C0)  # bti c; kIOReturnUnsupported; ret
             # _xart_locker_detect_anomaly (void) calls _xart_locker_call(MXART_LOCKER_GET_STATE)
             # and panics ("cant get state") on non-zero return before checking _xart_is_disabled().
             if "_xart_locker_detect_anomaly" in pk.exports:
-                fo_x = dst_exec_fo + pk.exports["_xart_locker_detect_anomaly"]
+                fo_x = _vpks_fo("_xart_locker_detect_anomaly")
                 struct.pack_into("<II", new_buf, fo_x, 0xD503245F, 0xD65F03C0)  # bti c; ret
             # _xart_get_mkey: when diskarbitrationd probes an encrypted stock iPadOS volume,
             # _xart_get_mkey.cold.1 panics ("M key derive-from-D failed") instead of returning -1.
             if "_xart_get_mkey" in pk.exports:
-                fo_x = dst_exec_fo + pk.exports["_xart_get_mkey"]
+                fo_x = _vpks_fo("_xart_get_mkey")
                 struct.pack_into("<III", new_buf, fo_x, 0xD503245F, 0x12800000, 0xD65F03C0)  # bti c; mov w0, #-1; ret
             # _escrow_stash_destroy_internal (void): panics ("invalid configuration") when
             # _stash_is_subject_to_xart() returns 0 during applekeystored keybag unlock.
             if "_escrow_stash_destroy_internal" in pk.exports:
-                fo_x = dst_exec_fo + pk.exports["_escrow_stash_destroy_internal"]
+                fo_x = _vpks_fo("_escrow_stash_destroy_internal")
                 struct.pack_into("<II", new_buf, fo_x, 0xD503245F, 0xD65F03C0)  # bti c; ret
             # Remaining 4 "invalid configuration" panic sites in AppleVPKeyStore when
             # _safe_xart_is_supported() == 0 (all xART-backed entropy/system-key paths):
@@ -1190,18 +1671,18 @@ def port_kexts(
             #   existing error paths).
             for xnm in ("_system_key_get_seed", "_system_key_operate"):
                 if xnm in pk.exports:
-                    fo_x = dst_exec_fo + pk.exports[xnm]
+                    fo_x = _vpks_fo(xnm)
                     struct.pack_into("<III", new_buf, fo_x, 0xD503245F, 0x12800160, 0xD65F03C0)  # bti c; mov w0, #-12; ret
             for xnm in ("_syncbag_entropy_get", "_syncbag_entropy_bump"):
                 if xnm in pk.exports:
-                    fo_x = dst_exec_fo + pk.exports[xnm]
+                    fo_x = _vpks_fo(xnm)
                     struct.pack_into("<III", new_buf, fo_x, 0xD503245F, 0x12800000, 0xD65F03C0)  # bti c; mov w0, #-1; ret
             # _get_session_uid: reads cred->cr_audit.as_aia_p->ai_auid ([x0, #0x80] -> [x8]),
             # which is always AU_DEFAUDITID (-1) on CONFIG_AUDIT=0 iPadOS. Read cred->cr_uid
             # ([x0, #0x18]) instead so user-session daemons (secd, transparencyd, coreauthd)
             # resolve their real UID (e.g. 501) instead of spamming unexpected session uid -1.
             if "_get_session_uid" in pk.exports:
-                gsu_fo = dst_exec_fo + pk.exports["_get_session_uid"]
+                gsu_fo = _vpks_fo("_get_session_uid")
                 patched_gsu = False
                 for i in range(0x20):
                     w0, w1 = struct.unpack_from("<II", new_buf, gsu_fo + i * 4)
@@ -1214,7 +1695,7 @@ def port_kexts(
                 if not patched_gsu:
                     raise LookupError("AppleVPKeyStore: could not locate cr_audit load in _get_session_uid")
             if "_avp_late_init" in pk.exports:
-                ali_fo = dst_exec_fo + pk.exports["_avp_late_init"]
+                ali_fo = _vpks_fo("_avp_late_init")
                 wait_idx = None
                 epil_idx = None
                 for i in range(0x10, 0x80):
@@ -1244,7 +1725,7 @@ def port_kexts(
         new_buf[dst_data_fo + dc_rel : dst_data_fo + dc_rel + dc_fs] = pk.raw_buf[dc_fo : dc_fo + dc_fs]
         # Populate kmod_info_t.address (+156, unslid VA) and .size (+164, __TEXT.vmsize) matching MH_FILESET
         kmod_fo = dst_data_fo + (pk.kmod_info_orig_va - d_vm)
-        struct.pack_into("<QQ", new_buf, kmod_fo + 156, pk.new_exec_va, t_vs)
+        struct.pack_into("<QQ", new_buf, kmod_fo + 156, pk.new_text_va, pk.text_alloc_size)
         # Zero stripped vtable slots
         for sva in pk.vtable_stripped_slots:
             fo = dst_data_fo + (sva - d_vm)
@@ -1260,7 +1741,11 @@ def port_kexts(
             page_fixups[pidx].append((poff, target_va, auth, key, adiv, div))
 
         def _reloc_orig_target(orig_tgt: int) -> int:
-            return (pk.new_exec_va + orig_tgt) if orig_tgt < d_vm else (pk.new_data_va + (orig_tgt - d_vm))
+            if orig_tgt < e_vm:
+                return pk.new_text_va + orig_tgt
+            if orig_tgt < d_vm:
+                return pk.new_exec_va + (orig_tgt - e_vm)
+            return pk.new_data_va + (orig_tgt - d_vm)
 
         fix_cnt = 0
         for ova, (bnm, auth, key, adiv, div, add) in pk.binds.items():
@@ -1285,7 +1770,7 @@ def port_kexts(
 
         stats.append(f"{pk.name}: adrp={tot_adrp}, vcalls={tot_sh} shifted/{tot_same} same, fixups={fix_cnt}")
         if verbose:
-            print(f"[kextport] {stats[-1]} (exec={pk.new_exec_va:#x}, data={pk.new_data_va:#x})")
+            print(f"[kextport] {stats[-1]} (text={pk.new_text_va:#x}, exec={pk.new_exec_va:#x}, data={pk.new_data_va:#x})")
 
     # Write chained ptr_fmt=8 pointers for each appended 16KB page
     n_new_pages = data_grow // PAGE_SIZE
@@ -1353,22 +1838,30 @@ def port_kexts(
     # Preserve stock load-command order: header metadata (UUID/BUILD_VERSION/UNIXTHREAD/CHAINED_FIXUPS),
     # then LC_SEGMENT_64 in ascending vmaddr (__LINKEDIT last), then LC_FILESET_ENTRY.
     rebuilt_cmds = bytearray()
+    kept_other_cnt = 0
     for cmd, c in other_chunks:
         if cmd != LC_FILESET_ENTRY:
             if cmd == LC_DYLD_CHAINED_FIXUPS:
                 struct.pack_into("<II", c, 8, new_cf_off, new_cf_sz)
             rebuilt_cmds.extend(c)
+            kept_other_cnt += 1
     for _, _, c in seg_chunks:
         rebuilt_cmds.extend(c)
     for cmd, c in other_chunks:
         if cmd == LC_FILESET_ENTRY:
+            name_off = struct.unpack_from("<I", c, 24)[0]
+            end_z = c.find(b"\x00", name_off)
+            entry_bid = bytes(c[name_off : end_z if end_z >= 0 else len(c)]).decode("ascii", errors="replace")
+            if entry_bid in neuter_bids:
+                continue
             rebuilt_cmds.extend(c)
+            kept_other_cnt += 1
 
     # Append LC_FILESET_ENTRY for each ported kext
     for pk in prepared:
         bid_bytes = pk.bundle_id.encode("ascii") + b"\x00"
         csz = _align_up(32 + len(bid_bytes), 8)
-        entry_cmd = struct.pack("<IIQQII", LC_FILESET_ENTRY, csz, pk.new_exec_va, pk.new_exec_va - base_va, 32, 0)
+        entry_cmd = struct.pack("<IIQQII", LC_FILESET_ENTRY, csz, pk.new_text_va, pk.new_text_va - base_va, 32, 0)
         entry_cmd += bid_bytes + b"\x00" * (csz - 32 - len(bid_bytes))
         rebuilt_cmds.extend(entry_cmd)
 
@@ -1376,7 +1869,9 @@ def port_kexts(
         raise ValueError(f"Outer Mach-O load commands ({32+len(rebuilt_cmds):#x}) overflow __TEXT ({s_text.filesize:#x})")
 
     new_buf[32 : 32 + len(rebuilt_cmds)] = rebuilt_cmds
-    new_ncmds = len(seg_chunks) + len(other_chunks) + len(prepared)
+    if len(rebuilt_cmds) < sizeofcmds:
+        new_buf[32 + len(rebuilt_cmds) : 32 + sizeofcmds] = b"\x00" * (sizeofcmds - len(rebuilt_cmds))
+    new_ncmds = len(seg_chunks) + kept_other_cnt + len(prepared)
     struct.pack_into("<II", new_buf, 16, new_ncmds, len(rebuilt_cmds))
 
     # Replace fk.buf and re-parse metadata
@@ -1394,7 +1889,14 @@ def port_kexts(
     # only strips execute from kernel.__LAST, keeping ported kexts ROX).
     _patch_arm_vm_prot_init_kext_tail(fk, s_pi.vmaddr, s_pi.vmsize, verbose=verbose)
 
-    return {"ported": [pk.name for pk in prepared], "data_grow": data_grow, "exec_used": exec_used, "stats": stats}
+    return {
+        "ported": [pk.name for pk in prepared],
+        "reclaimed": reclaim_bids,
+        "text_used": text_used,
+        "exec_used": exec_used,
+        "data_grow": data_grow,
+        "stats": stats,
+    }
 
 
 def _patch_arm_vm_prot_init_kext_tail(fk: FilesetKernel, tail_vm: int, tail_sz: int, verbose: bool = True) -> None:
@@ -1526,13 +2028,34 @@ def verify_kextport(fk: FilesetKernel, ported_names: list[str] | None = None) ->
                 if cur >= page_end:
                     raise AssertionError(f"Fixup chain escaped page {pi} at {cur:#x}")
 
-    # 3. Validate __PRELINK_INFO XML
+    # 3. Validate __PRELINK_INFO XML & ported LC_FILESET_ENTRY headers
     s_pi = fk.segments_by_name["__PRELINK_INFO"]
+    s_pt = fk.segments_by_name["__PRELINK_TEXT"]
+    s_te = fk.segments_by_name["__TEXT_EXEC"]
     pl = plistlib.loads(bytes(buf[s_pi.fileoff : s_pi.fileoff + s_pi.filesize]).rstrip(b"\x00"))
     bids = {d.get("CFBundleIdentifier") for d in pl["_PrelinkInfoDictionary"]}
+    bpaths = {d.get("_PrelinkBundlePath", "") for d in pl["_PrelinkInfoDictionary"]}
     if ported_names:
         for nm in ported_names:
-            assert any(nm in b for b in bids if b), f"Missing {nm} in __PRELINK_INFO"
+            assert any(f"/{nm}.kext" in p for p in bpaths) or any(nm.lower() in b.lower() for b in bids if b), (
+                f"Missing {nm} in __PRELINK_INFO"
+            )
+    for d in pl["_PrelinkInfoDictionary"]:
+        bid = d.get("CFBundleIdentifier")
+        if bid and bid in fk.entries:
+            ent = fk.entries[bid]
+            magic = struct.unpack_from("<I", buf, ent.fileoff)[0]
+            assert magic == 0xFEEDFACF, f"Entry {bid} @ {ent.vmaddr:#x} bad magic {magic:#x}"
+            if "__TEXT" in ent.segments:
+                t = ent.segments["__TEXT"]
+                in_pt = s_pt.vmaddr <= t.vmaddr and t.vmaddr + t.vmsize <= s_pt.vmaddr + s_pt.vmsize
+                in_te = s_te.vmaddr <= t.vmaddr and t.vmaddr + t.vmsize <= s_te.vmaddr + s_te.vmsize
+                assert in_pt or in_te, f"Entry {bid} __TEXT {t.vmaddr:#x}..{t.vmaddr+t.vmsize:#x} outside RO/ROX"
+            if "__TEXT_EXEC" in ent.segments:
+                e = ent.segments["__TEXT_EXEC"]
+                assert s_te.vmaddr <= e.vmaddr and e.vmaddr + e.vmsize <= s_te.vmaddr + s_te.vmsize, (
+                    f"Entry {bid} __TEXT_EXEC {e.vmaddr:#x}..{e.vmaddr+e.vmsize:#x} outside __TEXT_EXEC"
+                )
 
     return {"segments": len(fk.segments), "entries": len(fk.entries), "fixups_verified": total_fixups, "file_size": len(buf)}
 

@@ -6905,6 +6905,7 @@ def apply_all_kernel_patches(
     out_kc: str | Path,
     cave_src: str | Path | None = None,
     single_volume: bool = True,
+    restore_ramdisk: bool = False,
 ) -> FilesetKernel:
     import os
 
@@ -6946,7 +6947,10 @@ def apply_all_kernel_patches(
     patch_task_role_allow(fk)
     patch_gethostuuid_open(fk)
     patch_disable_child_panic_on_crash(fk)
-    patch_iokit_iosurface_root_name(fk)
+    if not restore_ramdisk:
+        # The RestoreRamDisk runs iPadOS userland, whose IOSurface.framework looks up the
+        # original "IOCoreSurfaceRoot" name and retries with sleep(1) for ~4 minutes.
+        patch_iokit_iosurface_root_name(fk)
     patch_iokit_disable_dext_crash_panic(fk)
     patch_multitouch_hid_plugin(fk)
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":

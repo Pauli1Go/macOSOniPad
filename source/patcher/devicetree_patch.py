@@ -134,6 +134,7 @@ def patch_devicetree_for_macos(
     system_spec: str | None = None,
     data_spec: str | None = None,
     single_volume: bool = True,
+    restore_ramdisk: bool = False,
     boot_uuid: str | None = None,
     boot_manifest_hash: str | None = None,
     preboot_spec: str | None = None,
@@ -269,7 +270,11 @@ def patch_devicetree_for_macos(
 
     fstab = root.resolve("/filesystems/fstab")
     if fstab is not None:
-        if single_volume:
+        if restore_ramdisk:
+            # rd=md0 installer: no macOS volume exists yet, so there is no system_spec/data_spec
+            # to point at. Keep the stock RestoreRamDisk fstab untouched.
+            pass
+        elif single_volume:
             # In single-volume layout, strip iPadOS secondary fstab entries that would try to mount
             # native iPadOS Data/xART/Preboot/Hardware volumes onto our macOS root!
             kept = []

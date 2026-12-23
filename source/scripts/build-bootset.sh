@@ -112,6 +112,8 @@ extras = [
     repo / "out/shims/awc_enable",
     repo / "out/shims/pencil_pair",
     repo / "out/shims/pencil_hid_bridge",
+    repo / "out/shims/kbd_power",
+    repo / "out/shims/trackpad_bridge",
     repo / "out/shims/libbt_btsync.dylib",
     repo / "out/shims/libbtleserver_stub.dylib",
 ]

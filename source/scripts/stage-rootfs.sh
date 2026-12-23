@@ -246,7 +246,7 @@ mkdir -p "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" \
          "$TARGET/usr/local/libexec" \
          "$TARGET/Library/LaunchDaemons" "$TARGET/Library/Preferences" \
          "$TARGET/private/var/root/.ssh" "$TARGET/private/var/db/dslocal/nodes/Default/users" \
-         "$TARGET/private/tmp" "$TARGET/Users/admin" "$TARGET/dev"
+         "$TARGET/private/tmp" "$TARGET/Users/${IPAD_MACOS_USER:-admin}" "$TARGET/dev"
 
 # Single-volume Data layout (iPadOS apfs.kext lacks macOS volume-group firmlinks).
 # IMPORTANT: /System/Volumes/Data MUST be a real directory, NOT a symlink to /!
@@ -274,6 +274,8 @@ if [ -L "$TARGET/.VolumeIcon.icns" ]; then
     rm -f "$TARGET/.VolumeIcon.icns"
 fi
 chmod 1777 "$TARGET/private/tmp"
+# The kernel only accepts the DriverKit shared cache below /private/preboot/Cryptexes
+ln -sfn /System/Volumes/Preboot "$TARGET/private/preboot"
 
 # Stage Cryptex1,AppOS (Safari.app, Web App.app, WebKit/Safari agents)
 rsync -aH "$APP_MNT/" "$TARGET/System/Volumes/Preboot/Cryptexes/App/"
@@ -738,7 +740,7 @@ if [ ! -f "$RETAG_CACHE/BlueTool.ipad" ] && [ -f "$IPAD_MNT/usr/sbin/BlueTool" ]
     BT_TMP="$(mktemp -d)"
     cp "$IPAD_MNT/usr/sbin/BlueTool" "$BT_TMP/BlueTool"
     codesign -d --entitlements ":-" "$BT_TMP/BlueTool" > "$BT_TMP/ent.plist" 2>/dev/null || true
-    "$PYTHON" "$REPO/tools/retag_macos_macho.py" "$BT_TMP/BlueTool" "$RETAG_CACHE/BlueTool.ipad"
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" -o "$RETAG_CACHE/BlueTool.ipad" "$BT_TMP/BlueTool"
     if [ -s "$BT_TMP/ent.plist" ]; then
         codesign -f -s - --timestamp=none --entitlements "$BT_TMP/ent.plist" "$RETAG_CACHE/BlueTool.ipad"
     else
@@ -842,14 +844,11 @@ if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" ]; t
         sed -i '' 's|<string>-virtualonly</string>||g' \
             "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
     fi
-    if ! grep -q 'HideUntilCheckIn' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"; then
-        awk '
-            /<key>com.apple.iohideventsystem<\/key>/ { in_hid=1; print; next }
-            in_hid && /<dict>/ { print; print "\t\t\t<key>HideUntilCheckIn</key>"; print "\t\t\t<true/>"; in_hid=0; next }
-            { print }
-        ' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" > "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp"
-        mv "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp" "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
-    fi
+    # Other services in this plist already use HideUntilCheckIn on 27.3, so check this key only.
+    WS_PLIST="$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
+    WS_KEY=":MachServices:com.apple.iohideventsystem:HideUntilCheckIn"
+    /usr/libexec/PlistBuddy -c "Set $WS_KEY true" "$WS_PLIST" 2>/dev/null || \
+        /usr/libexec/PlistBuddy -c "Add $WS_KEY bool true" "$WS_PLIST"
 fi
 
 # Allow kernelmanagerd to load on iPad DT (needed for DriverKit Wi-Fi com.apple.DriverKit-AppleBCMWLAN.dext)
@@ -1156,7 +1155,7 @@ cat > "$BTM_LD_DIR/com.macosonipad.audio.plist" <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>sleep 8; /usr/local/bin/set_default_audio >/dev/null 2>&1 || true</string>
+        <string>sleep 8; /usr/local/bin/set_default_audio &gt;/dev/null 2&gt;&amp;1 || true</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1387,6 +1386,19 @@ if [ -f "${APTICKET:-}" ]; then
     ISCPREBOOT_BOOT="$TARGET/System/Volumes/iSCPreboot/61706673-7575-6964-0000-766F6C756D07/boot/$BMH/usr/standalone"
     mkdir -p "$ISCPREBOOT_BOOT" "$TARGET/usr/standalone/firmware/FUD"
     ln -sfn /usr/standalone/firmware "$ISCPREBOOT_BOOT/firmware"
+    # Touch controller firmware, without it the touchscreen stays dead
+    MT_NAME="$(unzip -Z1 "$IPAD_IPSW" | grep -i "^Firmware/${BOARD}_Multitouch\.im4p$" || true)"
+    if [ -n "$MT_NAME" ]; then
+        MT_TMP="$(mktemp -d)"
+        unzip -oqj "$IPAD_IPSW" "$MT_NAME" -d "$MT_TMP"
+        "$IPSW" img4 create --im4p "$MT_TMP/$(basename "$MT_NAME")" --im4m "$APTICKET" \
+            --output "$TARGET/usr/standalone/firmware/FUD/Multitouch.img4" >/dev/null
+        rm -rf "$MT_TMP"
+    else
+        echo "  WARNING: no Multitouch firmware for $BOARD in $(basename "$IPAD_IPSW"), touch will not work"
+    fi
+else
+    echo "  WARNING: no APTicket yet, staging without touch firmware. Fetch the ticket and stage again."
 fi
 
 # Copy host SSH public key (if present) for passwordless root SSH on Day 1
@@ -1550,7 +1562,7 @@ for check in \
     "$TARGET/usr/local/libexec/macosonipad-grant-keyboard-tcc.sh" \
     "$TARGET/Library/LaunchDaemons/com.macosonipad.ipadkeyboard-tcc.plist" \
     "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" \
-    "$TARGET/private/var/db/dslocal/nodes/Default/users/admin.plist" \
+    "$TARGET/private/var/db/dslocal/nodes/Default/users/${IPAD_MACOS_USER:-admin}.plist" \
     "$TARGET/private/etc/kcpassword" \
     "$TARGET/Library/Preferences/com.apple.loginwindow.plist" \
     "$TARGET/private/var/log/com.apple.xpc.launchd" \

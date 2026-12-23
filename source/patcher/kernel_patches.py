@@ -5616,6 +5616,62 @@ def patch_main_stack_size(fk: FilesetKernel) -> None:
         )
 
 
+def patch_persona_adoption(fk: FilesetKernel) -> None:
+    """Let system processes without a persona act for another one, as the macOS kernel does.
+
+    iCloud services such as cloudd adopt the persona of the account for their work. The kernel
+    allows that only if the process may, which bank_task_initialize() decides. launchd of iPadOS
+    starts every process with a persona, so only the system personas count there. On macOS
+    processes have none, and platform binaries may adopt one as well. Without this CloudKit
+    refuses every request with "Invalid persona for container".
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 28, 4):
+        w0 = fk.read_u32(va)
+        if w0 != 0xB40000E0:  # cbz x0 (persona), +28
+            continue
+        w = [fk.read_u32(va + 4 * i) for i in range(7)]
+        if (
+            w[1] & 0xFFFFFC1F == 0xB9400C08  # ldr w8, [xP, #0xc]      persona type
+            and w[2] == 0x121E7908  # and w8, w8, #~2
+            and w[3] == 0x7100111F  # cmp w8, #4                system or system proxy
+            and w[4] == 0x54000061  # b.ne +12
+            and w[5] == 0x52800028  # mov w8, #1
+            and w[6] & 0xFFFFFC1F == 0xB9001C08  # str w8, [xB, #0x1c]     may adopt any persona
+        ):
+            hits.append((va, w))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 persona check in bank_task_initialize, found {len(hits)}")
+    va, w = hits[0]
+    bank = (w[6] >> 5) & 31
+    # Shortly before, bit 0 of the byte at +0x8c is set for platform binaries, through a register
+    # that points to +0x68: str w8, [xL, #0x68]! ... strb w10, [xL, #0x24]
+    before = [fk.read_u32(va - 4 * i) for i in range(1, 80)]
+    flag = [(x >> 5) & 31 for x in before if x & 0xFFFFFC00 == 0x39009000]
+    lock = [(x >> 5) & 31 for x in before if x & 0xFFFFFC00 == 0xB8068C00]
+    if len(flag) != 1 or flag != lock:
+        raise LookupError("bank_task_initialize does not store the platform flag as expected")
+    new = [
+        0x39400000 | 0x8C << 10 | bank << 5 | 9,  # ldrb w9, [xB, #0x8c]
+        0xB4000080,  # cbz x0, +16
+        w[1],  # ldr w8, [xP, #0xc]
+        0x52000109,  # eor w9, w8, #1
+        0x0A480929,  # and w9, w9, w8, lsr #2     types 4 and 6
+        0x12000129,  # and w9, w9, #1
+        0xB9000000 | 7 << 10 | bank << 5 | 9,  # str w9, [xB, #0x1c]
+    ]
+    for i, insn in enumerate(new):
+        fk.patch_u32(
+            f"xnu.persona_adoption_{i}",
+            va + 4 * i,
+            insn,
+            expected_insn=w[i],
+            note="Platform binaries without a persona may adopt one, like on macOS",
+        )
+
+
 def patch_wakeup_calendar_underflow(fk: FilesetKernel) -> None:
     """Keep the clock from jumping to the year 2415 when a sleep ends right after it began.
 
@@ -7082,8 +7138,8 @@ def apply_all_kernel_patches(
     patch_camera_isp_load_fw(fk)
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
-    for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size):
-        # Neither is needed to boot, so a kernel with different code is left as it is
+    for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size, patch_persona_adoption):
+        # None of them is needed to boot, so a kernel with different code is left as it is
         try:
             patch(fk)
         except LookupError as e:

@@ -1150,7 +1150,7 @@ cat > "$BTM_LD_DIR/com.macosonipad.audio.plist" <<'PLIST'
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>sleep 8; /usr/local/bin/set_default_audio >/dev/null 2>&1 || true</string>
+        <string>sleep 8; /usr/local/bin/set_default_audio &gt;/dev/null 2&gt;&amp;1 || true</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

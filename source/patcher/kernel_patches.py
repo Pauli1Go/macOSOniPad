@@ -5568,6 +5568,77 @@ def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     )
 
 
+def patch_wakeup_calendar_underflow(fk: FilesetKernel) -> None:
+    """Keep the clock from jumping to the year 2415 when a sleep ends right after it began.
+
+    clock_wakeup_calendar() advances the calendar by the growth of the total sleep time, which it
+    measures as `cntvct - (cntvct + timebase)` with two reads of the counter. If the CPU never
+    powered down, the timebase is unchanged and the total can be a few ticks lower than last time.
+    The unsigned difference then wraps to almost 2^64 ticks.
+
+    Uses the first read for both terms, so the total is exact, and clamps the difference at zero.
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    # Register numbers and page offsets are the compiler's choice, so only the shape is fixed
+    shape = [
+        (0xFFFFFFFF, 0xD5033FDF),  # isb
+        (0xFFFFFFE0, 0xD53BE040),  # mrs xC, cntvct_el0
+        (0xFFE0FC00, 0xCB000000),  # sub xT, xC, xA          total sleep time
+        (0x9F000000, 0x90000000),  # adrp xP, total@page
+        (0xFFC00000, 0xF9400000),  # ldr xO, [xP, total]
+        (0xFFE0FC00, 0xCB000000),  # sub xD, xT, xO          growth since the last wake
+        (0x9F000000, 0x90000000),  # adrp xQ, last_sleep@page
+        (0xFFC00000, 0xF9000000),  # str xD, [xQ, last_sleep]
+        (0xFFC00000, 0xF9000000),  # str xT, [xP, total]
+    ]
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 4 * len(shape), 4):
+        if fk.read_u32(va) != shape[0][1]:
+            continue
+        w = [fk.read_u32(va + 4 * i) for i in range(len(shape))]
+        if any((x & m) != v for x, (m, v) in zip(w, shape)):
+            continue
+        cnt, total, page, old, delta = w[1] & 31, w[2] & 31, w[3] & 31, w[4] & 31, w[5] & 31
+        if (
+            (w[2] >> 5) & 31 == cnt
+            and (w[4] >> 5) & 31 == page
+            and (w[5] >> 5) & 31 == total
+            and (w[5] >> 16) & 31 == old
+            and w[7] & 31 == delta
+            and w[8] & 31 == total
+            and (w[8] >> 5) & 31 == page
+            and (w[8] >> 10) & 0xFFF == (w[4] >> 10) & 0xFFF
+            # the first read must be in the same register, right before `add xA, xC, xA`
+            and fk.read_u32(va - 4) & 0xFFE0FC00 == 0x8B000000
+            and (fk.read_u32(va - 4) >> 5) & 31 == cnt
+            and fk.read_u32(va - 4) & 31 == (w[2] >> 16) & 31
+        ):
+            hits.append((va, w))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 clock_wakeup_calendar sleep time computation, found {len(hits)}")
+    va, w = hits[0]
+    if (va & ~0xFFF) != ((va + 12) & ~0xFFF):
+        raise LookupError(f"clock_wakeup_calendar computation at {va:#x} crosses a page")
+    delta = w[5] & 31
+    new = [
+        w[2],
+        w[3],  # adrp, still in the same page
+        w[4],
+        w[5] | 0x20000000,  # subs
+        0x9A803000 | delta << 16 | 31 << 5 | delta,  # csel xD, xzr, xD, lo
+        0xD503201F,  # nop
+    ]
+    for i, insn in enumerate(new):
+        fk.patch_u32(
+            f"xnu.wakeup_calendar_underflow_{i}",
+            va + 4 * i,
+            insn,
+            expected_insn=w[i],
+            note="Clamp the sleep time in clock_wakeup_calendar() at zero",
+        )
+
+
 def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
     """Mark internal auxiliary AppleEmbeddedAudio personalities private for CoreAudio HAL.
 
@@ -6963,6 +7034,12 @@ def apply_all_kernel_patches(
     patch_camera_isp_load_fw(fk)
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
+    for patch in (patch_wakeup_calendar_underflow,):
+        # Neither is needed to boot, so a kernel with different code is left as it is
+        try:
+            patch(fk)
+        except LookupError as e:
+            print(f"  WARNING: {patch.__name__} skipped: {e}")
     patch_audio_hide_aux_devices(fk)
     if os.environ.get("MACOSONIPAD_MACAUDIO", "1") != "1":
         patch_audio_speaker_name(fk)

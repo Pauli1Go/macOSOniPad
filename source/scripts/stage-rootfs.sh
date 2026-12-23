@@ -1079,17 +1079,21 @@ cat > "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" <<'PLIST'
     <!-- Requires EndpointSecurity (disabled above + es_disable=1); exit-1 crash-loops without it -->
     <key>com.apple.security.xprotectd</key>
     <true/>
+    <!-- Aborts at every start (no system volume length in the port). Each start holds up all
+         NSURLSession users that ask for the SSO configuration, Apple Account sign-in included -->
+    <key>com.apple.AppSSODaemon</key>
+    <true/>
 </dict>
 </plist>
 PLIST
 
 if [ "$VOLUME_LAYOUT" != "split" ]; then
-    # mds & AppSSODaemon abort on single-volume layout (no separate System/Data volumes).
+    # mds aborts on single-volume layout (no separate System/Data volumes).
     # While launchd holds their Mach ports open during SIGABRT throttling, sync XPC calls
     # (Finder MDQueryExecute, TextEdit, Preview, Safari SOAuthorizationCoordinator) hang.
     for _single_svc in \
         com.apple.metadata.mds com.apple.metadata.mds.index com.apple.metadata.mds.scan \
-        com.apple.metadata.mds.spindump com.apple.metadata.mds.stores com.apple.AppSSODaemon; do
+        com.apple.metadata.mds.spindump com.apple.metadata.mds.stores; do
         /usr/libexec/PlistBuddy -c "Add :${_single_svc} bool true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" 2>/dev/null || \
             /usr/libexec/PlistBuddy -c "Set :${_single_svc} true" "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist"
     done

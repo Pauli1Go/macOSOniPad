@@ -194,7 +194,7 @@ for rel in "${FIRMLINKS[@]}"; do
     esac
 done
 
-echo "[4/6] Re-enabling Spotlight (mds) & AppSSO on Data disabled.plist..."
+echo "[4/6] Re-enabling Spotlight (mds) on Data disabled.plist..."
 DISABLED_PLIST="$DATA_MNT/private/var/db/com.apple.xpc.launchd/disabled.plist"
 if [ -f "$DISABLED_PLIST" ]; then
     for k in \
@@ -202,11 +202,10 @@ if [ -f "$DISABLED_PLIST" ]; then
         com.apple.metadata.mds.index \
         com.apple.metadata.mds.scan \
         com.apple.metadata.mds.spindump \
-        com.apple.metadata.mds.stores \
-        com.apple.AppSSODaemon; do
+        com.apple.metadata.mds.stores; do
         /usr/libexec/PlistBuddy -c "Set :${k} false" "$DISABLED_PLIST" 2>/dev/null || true
     done
-    echo "  Updated disabled.plist: re-enabled mds* & AppSSODaemon"
+    echo "  Updated disabled.plist: re-enabled mds*"
 fi
 
 echo "[5/6] Populating Macintosh HD (/dev/$SYS_SLICE -> immutable System volume)..."

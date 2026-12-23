@@ -47,7 +47,7 @@ maybe_chown() {
 }
 
 echo "[1/9] Ensuring scoped arm64e helpers (libagxa12_macos_glue.dylib, absentd, apfs_boot_util) are built..."
-if [ ! -x "$REPO/out/shims/apfs_boot_util" ] || [ ! -x "$REPO/out/shims/pencil_hid_bridge" ] || [ ! -f "$REPO/out/shims/libagxa12_macos_glue.dylib" ]; then
+if [ ! -x "$REPO/out/shims/apfs_boot_util" ] || [ ! -x "$REPO/out/shims/pencil_hid_bridge" ] || [ ! -x "$REPO/out/shims/kbd_power" ] || [ ! -f "$REPO/out/shims/libagxa12_macos_glue.dylib" ]; then
     make -C "$REPO/shims" all
 fi
 
@@ -326,6 +326,7 @@ install -m 755 "$REPO/out/shims/ipad_buttond" "$TARGET/usr/local/bin/ipad_button
 install -m 755 "$REPO/out/shims/awc_enable" "$TARGET/usr/local/bin/awc_enable"
 install -m 755 "$REPO/out/shims/pencil_pair" "$TARGET/usr/local/bin/pencil_pair"
 install -m 755 "$REPO/out/shims/pencil_hid_bridge" "$TARGET/usr/local/bin/pencil_hid_bridge"
+install -m 755 "$REPO/out/shims/kbd_power" "$TARGET/usr/local/bin/kbd_power"
 install -m 755 "$REPO/out/shims/libbt_btsync.dylib" "$TARGET/usr/local/lib/libbt_btsync.dylib"
 install -m 755 "$REPO/out/shims/libbtleserver_stub.dylib" "$TARGET/usr/local/lib/libbtleserver_stub.dylib"
 if [ -f "$REPO/out/shims/cameracaptured_h10" ]; then
@@ -1302,6 +1303,30 @@ cat > "$BTM_LD_DIR/com.macosonipad.touch-enable.plist" <<'PLIST'
 PLIST
 maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
 chmod 644 "$BTM_LD_DIR/com.macosonipad.touch-enable.plist"
+
+# Switch on Smart Connector keyboards that wait for the host (Logitech Combo Touch)
+cat > "$BTM_LD_DIR/com.macosonipad.kbd-power.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.kbd-power</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/kbd_power</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/kbd_power.log</string>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$BTM_LD_DIR/com.macosonipad.kbd-power.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.kbd-power.plist"
 
 # Stage Apple Pencil 2 Scorpius magnetic charging / OOB pairing enabler (runs once at boot)
 cat > "$BTM_LD_DIR/com.macosonipad.awc-enable.plist" <<'PLIST'

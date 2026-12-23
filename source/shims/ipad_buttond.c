@@ -14,13 +14,24 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOReturn.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach/mach_init.h>
 #include <mach/mach_time.h>
+#include <mach/thread_act.h>
+#include <mach/thread_policy.h>
+#include <notify.h>
+#include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,6 +45,9 @@ typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 typedef void (*IOHIDEventSystemClientEventCallback)(
     void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event);
 
+/* Returns true to drop the event before anyone else sees it */
+typedef bool (*HIDEventFilterCallback)(void *target, void *refcon, void *sender, IOHIDEventRef event);
+
 extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreateWithType(
     CFAllocatorRef allocator, int clientType, CFDictionaryRef attributes);
 extern void IOHIDEventSystemClientSetMatching(
@@ -43,13 +57,22 @@ extern void IOHIDEventSystemClientRegisterEventCallback(
     void *target, void *refcon);
 extern void IOHIDEventSystemClientScheduleWithRunLoop(
     IOHIDEventSystemClientRef client, CFRunLoopRef runloop, CFStringRef mode);
+extern void IOHIDEventSystemClientUnscheduleWithRunLoop(
+    IOHIDEventSystemClientRef client, CFRunLoopRef runloop, CFStringRef mode);
+extern void IOHIDEventSystemClientRegisterEventFilterCallback(
+    IOHIDEventSystemClientRef client, HIDEventFilterCallback cb, void *target, void *refcon);
+extern void IOHIDEventSystemClientUnregisterEventFilterCallback(
+    IOHIDEventSystemClientRef client, HIDEventFilterCallback cb, void *target, void *refcon);
 extern CFArrayRef IOHIDEventSystemClientCopyServices(IOHIDEventSystemClientRef client);
+extern Boolean IOHIDServiceClientSetProperty(IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value);
 
 extern uint32_t IOHIDEventGetType(IOHIDEventRef event);
 extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 
 #define kIOHIDEventSystemClientTypeMonitor 1
 #define kIOHIDEventTypeKeyboard            3
+#define kIOHIDEventTypeDigitizer           11
+#define kIOHIDEventFieldDigitizerTouch     ((11u << 16) | 9u)
 #define kIOHIDEventFieldKeyboardUsagePage  ((3u << 16) | 0u)
 #define kIOHIDEventFieldKeyboardUsage      ((3u << 16) | 1u)
 #define kIOHIDEventFieldKeyboardDown       ((3u << 16) | 2u)
@@ -63,6 +86,23 @@ extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 #define SHORT_PRESS_MAX_NS  (1000ULL * 1000000ULL)
 #define SLEEP_COOLDOWN_NS   (2500ULL * 1000000ULL)
 #define WAKE_GRACE_NS       (3000ULL * 1000000ULL)
+#define USAGE_PAGE_COVER    0xFF09
+#define USAGE_COVER_CLOSED  0x02    /* magnet of a closed cover; usage 1 is always on */
+#define USAGE_PAGE_DESKTOP  0x01
+#define USAGE_KEYBOARD      0x06
+#define USAGE_PAGE_KEYS     0x07
+#define USAGE_PAGE_DIGITIZER 0x0D
+#define USAGE_TOUCHSCREEN   0x04
+#define USAGE_TRACKPAD      0x0C
+#define COVER_SETTLE_NS     (700LL * 1000000LL)
+#define COVER_RETRY_NS      (5LL * 1000000000LL)
+#define COVER_NOTIFICATION  "com.macosonipad.cover-closed"      /* its state is 1 while closed */
+#define TOUCH_ON            0       /* InputDetectionMode, 255 is also the state after boot */
+#define TOUCH_OFF           255
+#define RELEASE_NS          (300ULL * 1000000ULL)
+#define DISPLAY_WAKE_NS     (450LL * 1000000LL)
+#define DISPLAY_OFF_GAP_NS  (300ULL * 1000000ULL)
+#define SLEEP_HOLD_NS       (5500LL * 1000000LL)
 
 static mach_timebase_info_data_t g_tb;
 static io_connect_t g_pm_root = 0;
@@ -75,6 +115,27 @@ static uint64_t g_volup_ts = 0;
 static uint64_t g_power_ts = 0;
 static uint64_t g_last_shot_ts = 0;
 static uint64_t g_last_sleep_ts = 0;
+static _Atomic bool g_cover_closed = false;
+static _Atomic uint64_t g_cover_closed_ts = 0;
+static _Atomic unsigned g_dropped_keys, g_dropped_touches;
+static CFRunLoopRef g_filter_loop;      /* the next two belong to its thread */
+static bool g_key_dropped[256];
+static IOHIDEventSystemClientRef g_input_filters[3];
+static int g_display_off_fd = -1;
+static uint64_t g_last_display_off_ts = 0;
+
+static void cover_check(int64_t delay);
+static void cover_event(bool closed);
+static bool cover_is_closed(void);
+static void display_off(void);
+static void block_input(bool on);
+static void on_filter_thread(void (^block)(void));
+static void silence_input(bool on);
+
+static void wake_display(void) {
+    IOPMAssertionID aid = 0;
+    IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &aid);
+}
 
 static uint64_t now_ns(void) {
     return mach_absolute_time() * g_tb.numer / g_tb.denom;
@@ -91,21 +152,45 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         g_in_sleep = true;
         g_power_down = false;
         g_power_chord_used = true;
-        IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        /* powerd blocks dark wake -> sleep for 5 s after this message. The iPadOS kernel answers
+         * that with a full wake instead of waiting, so keep it here until the block is gone.
+         * The display is already off. The kernel waits up to 7 s. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SLEEP_HOLD_NS), dispatch_get_main_queue(), ^{
+            IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        });
         break;
     case kIOMessageSystemWillPowerOn:
         g_in_sleep = false;
         g_last_wake_ts = now_ns();
         g_power_down = false;
         g_power_chord_used = true;
+        /* The cover may have closed during sleep, so drop the touches before they keep it awake */
+        if (!g_cover_closed && cover_is_closed()) {
+            g_cover_closed_ts = 0;
+            g_cover_closed = true;
+            on_filter_thread(^{ block_input(true); });
+            silence_input(true);
+        }
+        /* The cover sensor and the network wake the iPad too, and the kernel turns every wake into
+         * a full one. WindowServer drops the request until the display is on. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, DISPLAY_WAKE_NS), dispatch_get_main_queue(), ^{
+            if (cover_is_closed()) display_off();
+        });
         break;
     case kIOMessageSystemHasPoweredOn: {
         g_in_sleep = false;
         g_last_wake_ts = now_ns();
         g_power_down = false;
         g_power_chord_used = true;
-        IOPMAssertionID aid = 0;
-        IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &aid);
+        /* macOS drops the event that woke it, so the cover may have moved unnoticed */
+        cover_event(cover_is_closed());
+        silence_input(g_cover_closed);      /* the drivers may have been asleep the first time */
+        if (g_cover_closed) {
+            display_off();
+            cover_check(COVER_SETTLE_NS);
+        }
+        else
+            wake_display();
         break;
     }
     default:
@@ -127,10 +212,19 @@ static void trigger_screenshot(void) {
     struct tm tm_now;
     localtime_r(&t, &tm_now);
 
-    char path[512];
+    struct passwd *pw = getpwuid(uid);
+    if (!pw || !pw->pw_name || !pw->pw_dir) {
+        fprintf(stderr, "ipad_buttond: no account for uid %u, screenshot skipped\n", (unsigned)uid);
+        fflush(stderr);
+        return;
+    }
+    char user[256];
+    snprintf(user, sizeof(user), "%s", pw->pw_name);
+
+    char path[1024];
     snprintf(path, sizeof(path),
-             "/Users/admin/Desktop/Screenshot %04d-%02d-%02d at %02d.%02d.%02d.png",
-             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             "%s/Desktop/Screenshot %04d-%02d-%02d at %02d.%02d.%02d.png",
+             pw->pw_dir, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
              tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
 
     char uid_str[32];
@@ -142,7 +236,7 @@ static void trigger_screenshot(void) {
         uid_str,
         "/usr/bin/sudo",
         "-u",
-        "admin",
+        user,
         "/usr/sbin/screencapture",
         path,
         NULL,
@@ -158,8 +252,269 @@ static void trigger_sleep(void) {
     char *argv[] = { "/usr/bin/pmset", "sleepnow", NULL };
     pid_t pid = 0;
     int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
-    fprintf(stderr, "ipad_buttond: power button -> pmset sleepnow (rc=%d pid=%d)\n", rc, pid);
+    fprintf(stderr, "ipad_buttond: pmset sleepnow (rc=%d pid=%d)\n", rc, pid);
     fflush(stderr);
+}
+
+/* `pmset displaysleepnow` needs over a second right after a wake, most of it for loading SkyLight.
+ * So a second instance of this program loads it in advance and waits for one byte. */
+static int display_off_helper(void) {
+    int (*request_idle)(void) = NULL;
+    void *skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW);
+    if (skylight) *(void **)&request_idle = dlsym(skylight, "SLSDisplayManagerRequestDisplaysIdle");
+    char go;
+    if (!request_idle) return 1;
+    return read(STDIN_FILENO, &go, 1) == 1 ? request_idle() : 0;
+}
+
+static void prepare_display_off(void) {
+    int fds[2];
+    if (g_display_off_fd >= 0 || pipe(fds) != 0) return;
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&actions, fds[0]);
+    char *argv[] = { (char *)getprogname(), "--display-off", NULL };
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, "/usr/local/bin/ipad_buttond", &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[0]);
+    if (rc == 0) g_display_off_fd = fds[1];
+    else close(fds[1]);
+}
+
+static void display_off(void) {
+    uint64_t ts = now_ns();
+    if (g_display_off_fd < 0 || (g_last_display_off_ts && ts - g_last_display_off_ts < DISPLAY_OFF_GAP_NS)) return;
+    g_last_display_off_ts = ts;
+    bool sent = write(g_display_off_fd, "1", 1) == 1;
+    close(g_display_off_fd);
+    g_display_off_fd = -1;
+    fprintf(stderr, "ipad_buttond: display off%s\n", sent ? "" : " failed");
+    fflush(stderr);
+    prepare_display_off();
+}
+
+/* Reads the sensor from the button driver: bit n of ButtonStateMask is entry n of ButtonUsagePairs.
+ * If the driver does not tell, the cover counts as open: display and input must not stay off. */
+static bool cover_is_closed(void) {
+    bool closed = false;
+    io_service_t buttons = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleM68Buttons"));
+    if (!buttons) return closed;
+    CFArrayRef pairs = IORegistryEntryCreateCFProperty(buttons, CFSTR("ButtonUsagePairs"), kCFAllocatorDefault, 0);
+    CFDictionaryRef debug = IORegistryEntryCreateCFProperty(buttons, CFSTR("DebugState"), kCFAllocatorDefault, 0);
+    IOObjectRelease(buttons);
+    if (pairs && CFGetTypeID(pairs) == CFArrayGetTypeID() && debug && CFGetTypeID(debug) == CFDictionaryGetTypeID()) {
+        CFNumberRef number = CFDictionaryGetValue(debug, CFSTR("ButtonStateMask"));
+        int64_t mask = 0, pair = 0;
+        if (number && CFGetTypeID(number) == CFNumberGetTypeID() && CFNumberGetValue(number, kCFNumberSInt64Type, &mask)) {
+            for (CFIndex i = 0; i < CFArrayGetCount(pairs) && i < 32; i++) {
+                CFNumberRef entry = CFArrayGetValueAtIndex(pairs, i);
+                if (CFGetTypeID(entry) == CFNumberGetTypeID() && CFNumberGetValue(entry, kCFNumberSInt64Type, &pair) &&
+                    pair == ((int64_t)USAGE_PAGE_COVER << 32 | USAGE_COVER_CLOSED))
+                    closed = (mask >> i) & 1;
+            }
+        }
+    }
+    if (pairs) CFRelease(pairs);
+    if (debug) CFRelease(debug);
+    return closed;
+}
+
+/* Sleeps while the cover stays closed, again if something else wakes the iPad */
+static void cover_check(int64_t delay) {
+    static unsigned gen;
+    unsigned mine = ++gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        if (mine != gen || !g_cover_closed) return;
+        if (!g_in_sleep) trigger_sleep();
+        cover_check(COVER_RETRY_NS);
+    });
+}
+
+/* A folio presses its keyboard on the touchscreen while it is closed. macOS takes the touches and
+ * key presses for user activity and wakes up again, so they are dropped until the cover opens.
+ * Right after closing, releases of what was down before still pass, it would stay down otherwise. */
+static bool on_input_filter(void *target, void *refcon, void *sender, IOHIDEventRef event) {
+    (void)target;
+    (void)refcon;
+    (void)sender;
+    if (!g_cover_closed || !event) return false;
+    bool just_closed = now_ns() - g_cover_closed_ts < RELEASE_NS;
+    uint32_t type = IOHIDEventGetType(event);
+    if (type == kIOHIDEventTypeKeyboard) {
+        CFIndex page = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsagePage);
+        CFIndex usage = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage);
+        bool down = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown) != 0;
+        if (page == USAGE_PAGE_KEYS && usage >= 0 && usage < 256) {
+            if (!down && !g_key_dropped[usage] && just_closed) return false;
+            g_key_dropped[usage] = down;
+        }
+        g_dropped_keys++;
+        return true;
+    }
+    if (type == kIOHIDEventTypeDigitizer) {
+        if (just_closed && !IOHIDEventGetIntegerValue(event, kIOHIDEventFieldDigitizerTouch)) return false;
+        g_dropped_touches++;
+        return true;
+    }
+    return false;
+}
+
+/* macOS waits 17 ms for the answer of a filter and then lets the event through. The main thread
+ * starts programs and may wait for a busy CPU, so the filters have a real time thread. */
+static void *filter_thread(void *ready) {
+    double ms = 1e6 * g_tb.denom / g_tb.numer;
+    thread_time_constraint_policy_data_t t = {
+        .period = 0, .computation = 0.5 * ms, .constraint = 2 * ms, .preemptible = 1,
+    };
+    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&t, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    CFRunLoopSourceContext none = { 0 };
+    CFRunLoopSourceRef keep = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &none);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), keep, kCFRunLoopDefaultMode);
+    g_filter_loop = CFRunLoopGetCurrent();
+    dispatch_semaphore_signal((dispatch_semaphore_t)ready);
+    CFRunLoopRun();
+    return NULL;
+}
+
+static void on_filter_thread(void (^block)(void)) {
+    CFRunLoopPerformBlock(g_filter_loop, kCFRunLoopDefaultMode, block);
+    CFRunLoopWakeUp(g_filter_loop);
+}
+
+static CFDictionaryRef usage_match(int page, int usage);
+
+/* Returns false if there is no touchscreen yet. The driver reports success only for a change. */
+static bool set_touch_mode(int16_t mode) {
+    IOHIDEventSystemClientRef c = IOHIDEventSystemClientCreateWithType(
+        kCFAllocatorDefault, kIOHIDEventSystemClientTypeMonitor, NULL);
+    if (!c) return false;
+    CFDictionaryRef match = usage_match(USAGE_PAGE_DIGITIZER, USAGE_TOUCHSCREEN);
+    IOHIDEventSystemClientSetMatching(c, match);
+    CFRelease(match);
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(c);
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt16Type, &mode);
+    CFIndex count = services ? CFArrayGetCount(services) : 0;
+    for (CFIndex i = 0; i < count; i++)
+        IOHIDServiceClientSetProperty((IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i), CFSTR("InputDetectionMode"), value);
+    CFRelease(value);
+    if (services) CFRelease(services);
+    CFRelease(c);
+    return count > 0;
+}
+
+/* Filters are not enough: macOS counts input as user activity before it asks them, and turns the
+ * display on. So the touchscreen is switched off here, and kbd_power does it for the keyboard. */
+static void silence_input(bool on) {
+    static dispatch_queue_t queue;
+    static int token = NOTIFY_TOKEN_INVALID;
+    static _Atomic unsigned gen;
+    unsigned mine = ++gen;
+    if (!queue) {
+        queue = dispatch_queue_create("silence_input", DISPATCH_QUEUE_SERIAL);
+        notify_register_check(COVER_NOTIFICATION, &token);
+    }
+    notify_set_state(token, on);
+    notify_post(COVER_NOTIFICATION);
+    dispatch_async(queue, ^{
+        bool ok = false;
+        for (int i = 0; i < 20 && !ok && mine == gen; i++) {
+            if (i) usleep(250000);
+            ok = set_touch_mode(on ? TOUCH_OFF : TOUCH_ON);
+        }
+        if (!ok && mine == gen) fprintf(stderr, "ipad_buttond: no touchscreen to switch %s\n", on ? "off" : "on");
+    });
+}
+
+static CFDictionaryRef usage_match(int page, int usage) {
+    CFNumberRef cf_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef cf_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    const void *keys[] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+    const void *vals[] = { cf_page, cf_usage };
+    CFDictionaryRef match = CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(cf_page);
+    CFRelease(cf_usage);
+    return match;
+}
+
+static IOHIDEventSystemClientRef add_filter(int page, int usage, HIDEventFilterCallback callback) {
+    IOHIDEventSystemClientRef c = IOHIDEventSystemClientCreateWithType(
+        kCFAllocatorDefault, kIOHIDEventSystemClientTypeMonitor, NULL);
+    if (!c) return NULL;
+    CFDictionaryRef match = usage_match(page, usage);
+    IOHIDEventSystemClientSetMatching(c, match);
+    CFRelease(match);
+    IOHIDEventSystemClientRegisterEventFilterCallback(c, callback, NULL, NULL);
+    IOHIDEventSystemClientScheduleWithRunLoop(c, g_filter_loop, kCFRunLoopDefaultMode);
+    return c;
+}
+
+/* Only there while the cover is closed: a filter delays every event by a round trip */
+static void block_input(bool on) {
+    static const int usages[3][2] = {
+        { USAGE_PAGE_DIGITIZER, USAGE_TOUCHSCREEN },
+        { USAGE_PAGE_DIGITIZER, USAGE_TRACKPAD },
+        { USAGE_PAGE_DESKTOP, USAGE_KEYBOARD },
+    };
+    if (on) {
+        memset(g_key_dropped, 0, sizeof(g_key_dropped));
+        g_dropped_keys = g_dropped_touches = 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        IOHIDEventSystemClientRef c = g_input_filters[i];
+        if (on && !c) {
+            g_input_filters[i] = add_filter(usages[i][0], usages[i][1], on_input_filter);
+        } else if (!on && c) {
+            IOHIDEventSystemClientUnregisterEventFilterCallback(c, on_input_filter, NULL, NULL);
+            IOHIDEventSystemClientUnscheduleWithRunLoop(c, g_filter_loop, kCFRunLoopDefaultMode);
+            CFRelease(c);
+            g_input_filters[i] = NULL;
+        }
+    }
+}
+
+/* A display-off or sleep request from just before the cover opened may only arrive afterwards */
+static void wake_after_opening(int tries) {
+    wake_display();
+    if (tries <= 1) return;
+    uint64_t sleep_ts = g_last_sleep_ts;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!g_cover_closed && g_last_sleep_ts == sleep_ts) wake_after_opening(tries - 1);
+    });
+}
+
+static void cover_event(bool closed) {
+    if (g_cover_closed == closed) return;
+    if (closed) g_cover_closed_ts = now_ns();
+    g_cover_closed = closed;
+    fprintf(stderr, "ipad_buttond: cover %s%s", closed ? "closed" : "opened", g_in_sleep ? " in sleep" : "");
+    if (closed) fprintf(stderr, "\n");
+    else fprintf(stderr, ", dropped %u key and %u touch events\n", (unsigned)g_dropped_keys, (unsigned)g_dropped_touches);
+    fflush(stderr);
+    on_filter_thread(^{ block_input(closed); });
+    silence_input(closed);
+    if (closed)
+        cover_check(COVER_SETTLE_NS);
+    else
+        wake_after_opening(4);
+}
+
+/* Takes the cover sensor away from macOS, for which closing the cover would be a key press */
+static bool on_button_filter(void *target, void *refcon, void *sender, IOHIDEventRef event) {
+    (void)target;
+    (void)refcon;
+    (void)sender;
+    if (!event || IOHIDEventGetType(event) != kIOHIDEventTypeKeyboard ||
+        IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsagePage) != USAGE_PAGE_COVER) return false;
+    if (IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage) == USAGE_COVER_CLOSED) {
+        bool closed = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown) != 0;
+        dispatch_async(dispatch_get_main_queue(), ^{ cover_event(closed); });
+    }
+    return true;
 }
 
 static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event) {
@@ -172,6 +527,10 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
     uint32_t usage = (uint32_t)IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardUsage);
     CFIndex down = IOHIDEventGetIntegerValue(event, kIOHIDEventFieldKeyboardDown);
 
+    if (page == USAGE_PAGE_COVER && usage == USAGE_COVER_CLOSED) {
+        cover_event(down != 0);
+        return;
+    }
     if (page != USAGE_PAGE_CONSUMER) return;
 
     uint64_t ts = now_ns();
@@ -180,9 +539,14 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
         if (g_volup_down) g_volup_ts = ts;
     } else if (usage == USAGE_POWER) {
         bool now_down = (down != 0);
+        if (now_down && g_in_sleep) wake_display();
         if (now_down && !g_power_down) {
             g_power_ts = ts;
             g_power_chord_used = false;
+            if (g_cover_closed) {   /* whatever the sensor says, this turns the iPad on */
+                cover_event(false);
+                g_power_chord_used = true;
+            }
         } else if (!now_down && g_power_down) {
             uint64_t held = (ts >= g_power_ts) ? (ts - g_power_ts) : 0;
             bool in_wake_grace = g_in_sleep ||
@@ -209,9 +573,15 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--display-off") == 0) return display_off_helper();
     mach_timebase_info(&g_tb);
     signal(SIGCHLD, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    pthread_t thread;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    if (pthread_create(&thread, NULL, filter_thread, ready) != 0) return 1;
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
 
     IONotificationPortRef pm_port = NULL;
     io_object_t pm_notifier = 0;
@@ -222,15 +592,7 @@ int main(void) {
                            kCFRunLoopDefaultMode);
     }
 
-    int page = USAGE_PAGE_CONSUMER;
-    int usage = 0x01;
-    CFNumberRef cf_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
-    CFNumberRef cf_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
-    const void *keys[] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
-    const void *vals[] = { cf_page, cf_usage };
-    CFDictionaryRef match = CFDictionaryCreate(
-        kCFAllocatorDefault, keys, vals, 2,
-        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef match = usage_match(USAGE_PAGE_CONSUMER, 0x01);
 
     /* Wait until IOHIDEventSystem has enumerated AppleM68Buttons (>= 1 consumer service),
      * avoiding the early-boot race where Monitor connects before WindowServer/hidd is ready. */
@@ -255,8 +617,6 @@ int main(void) {
     if (!client) {
         fprintf(stderr, "ipad_buttond: IOHIDEventSystemClientCreateWithType(Monitor) failed\n");
         CFRelease(match);
-        CFRelease(cf_page);
-        CFRelease(cf_usage);
         return 1;
     }
 
@@ -267,9 +627,13 @@ int main(void) {
     fflush(stderr);
 
     CFRelease(match);
-    CFRelease(cf_page);
-    CFRelease(cf_usage);
+    prepare_display_off();
+    if (!add_filter(USAGE_PAGE_CONSUMER, 0x01, on_button_filter))
+        fprintf(stderr, "ipad_buttond: no event filter, closing the cover will wake the display\n");
 
+    /* Only noted, so that opening it works. The iPad may have been started with a closed cover. */
+    g_cover_closed = cover_is_closed();
+    if (!g_cover_closed) silence_input(false);
     CFRunLoopRun();
     return 0;
 }

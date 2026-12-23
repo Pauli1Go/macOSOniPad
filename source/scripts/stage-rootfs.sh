@@ -1251,6 +1251,8 @@ cat > "$BTM_LD_DIR/com.macosonipad.ipad-buttond.plist" <<'PLIST'
     <array>
         <string>/usr/local/bin/ipad_buttond</string>
     </array>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

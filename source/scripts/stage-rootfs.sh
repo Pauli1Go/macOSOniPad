@@ -969,6 +969,23 @@ chmod 600 "$STAGE_PREFS/com.apple.SetupAssistant.plist"
 if [ -f "$STAGE_PREFS/com.apple.loginwindow.plist" ]; then
     /usr/libexec/PlistBuddy -c "Delete :MiniBuddyLaunch" "$STAGE_PREFS/com.apple.loginwindow.plist" 2>/dev/null || true
 fi
+# More sharp sizes in System Settings > Displays. On the 11" panel macOS only offers 1194x834 in HiDPI.
+case "${BOARD:-j417}" in
+j417 | j418 | j317 | j317x | j318 | j318x)
+    DISP_OVR="$TARGET/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610"
+    mkdir -p "$DISP_OVR"
+    "$PYTHON" - "$DISP_OVR/DisplayProductID-756e6b6e" <<'PY'
+import plistlib, struct, sys
+sizes = [(1280, 894), (1344, 938), (1389, 970), (1492, 1042), (1600, 1118), (1792, 1252)]
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump({
+        "DisplayVendorID": 0x610, "DisplayProductID": 0x756E6B6E, "DisplayProductName": "iPad",
+        "scale-resolutions": [struct.pack(">III", w * 2, h * 2, 1) for w, h in sizes],
+    }, f)
+PY
+    ;;
+esac
+
 # Enable macOS native Accessibility Keyboard (AssistiveControlType=2) as the on-screen keyboard
 if [ ! -f "$STAGE_PREFS/com.apple.universalaccess.plist" ]; then
     cat > "$STAGE_PREFS/com.apple.universalaccess.plist" <<'PLIST'

@@ -711,6 +711,11 @@ if [ -d "$IPAD_WLAN_DEXT" ]; then
     # trusted via merged 24C69 Static TrustCache in trustcache.img4)
     rm -rf "$MAC_WLAN_DEXT"
     rsync -aH "$IPAD_WLAN_DEXT/" "$MAC_WLAN_DEXT/"
+    # The iPadOS dext posts the iPadOS layout of apple80211_lqm_event_data, but the DriverKit cache is the
+    # macOS one: without this patch every Wi-Fi link is dropped after 60 s ("missed beacons timeout").
+    "$PYTHON" "$REPO/tools/patch_wlan_dext.py" "$IPAD_WLAN_DEXT/com.apple.DriverKit-AppleBCMWLAN" \
+        -o "$TRANSPLANTED_DIR/com.apple.DriverKit-AppleBCMWLAN"
+    install -m 755 "$TRANSPLANTED_DIR/com.apple.DriverKit-AppleBCMWLAN" "$MAC_WLAN_DEXT/com.apple.DriverKit-AppleBCMWLAN"
 fi
 for rev in C-4378__s-B0 C-4378__s-B1; do
     if [ -d "$IPAD_WLAN_DEXT/Firmware/$rev" ]; then

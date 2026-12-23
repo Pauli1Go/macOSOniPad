@@ -318,6 +318,17 @@ ln -sfn ../Volumes/Preboot/Cryptexes/OS/System/Library/dyld "$TARGET/System/Libr
 # --- Install stock-launchd-compatible helpers (ZERO DYLD_INSERT_LIBRARIES!) ---
 echo "[5/9] Installing apfs_boot_util, absentd, and set_default_audio (keeping stock unmodified /sbin/launchd as PID 1)..."
 install -m 755 "$REPO/out/shims/absentd" "$TARGET/usr/local/libexec/absentd"
+
+# hdiutil attach: the legacy disk image driver of iPadOS only has the in-kernel drive (shims/hdiutil_shim.m)
+[ -x "$REPO/out/shims/hdiutil_shim" ] || make -C "$REPO/shims" all
+if [ -f "$TARGET/usr/bin/hdiutil" ] && [ ! -f "$TARGET/usr/bin/hdiutil.orig" ]; then
+    mv "$TARGET/usr/bin/hdiutil" "$TARGET/usr/bin/hdiutil.orig"
+fi
+if [ -f "$TARGET/usr/bin/hdiutil.orig" ]; then
+    install -m 755 "$REPO/out/shims/hdiutil_shim" "$TARGET/usr/bin/hdiutil"
+    maybe_chown root:wheel "$TARGET/usr/bin/hdiutil" "$TARGET/usr/bin/hdiutil.orig"
+fi
+
 mkdir -p "$TARGET/usr/local/bin" "$TARGET/usr/local/lib"
 TRANSPLANTED_DIR="$SCRATCH_DIR/transplanted"
 mkdir -p "$TRANSPLANTED_DIR"

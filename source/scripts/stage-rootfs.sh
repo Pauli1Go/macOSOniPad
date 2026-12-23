@@ -246,7 +246,7 @@ mkdir -p "$TARGET/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld" \
          "$TARGET/usr/local/libexec" \
          "$TARGET/Library/LaunchDaemons" "$TARGET/Library/Preferences" \
          "$TARGET/private/var/root/.ssh" "$TARGET/private/var/db/dslocal/nodes/Default/users" \
-         "$TARGET/private/tmp" "$TARGET/Users/admin" "$TARGET/dev"
+         "$TARGET/private/tmp" "$TARGET/Users/${IPAD_MACOS_USER:-admin}" "$TARGET/dev"
 
 # Single-volume Data layout (iPadOS apfs.kext lacks macOS volume-group firmlinks).
 # IMPORTANT: /System/Volumes/Data MUST be a real directory, NOT a symlink to /!
@@ -1557,7 +1557,7 @@ for check in \
     "$TARGET/usr/local/libexec/macosonipad-grant-keyboard-tcc.sh" \
     "$TARGET/Library/LaunchDaemons/com.macosonipad.ipadkeyboard-tcc.plist" \
     "$TARGET/private/var/db/com.apple.xpc.launchd/disabled.plist" \
-    "$TARGET/private/var/db/dslocal/nodes/Default/users/admin.plist" \
+    "$TARGET/private/var/db/dslocal/nodes/Default/users/${IPAD_MACOS_USER:-admin}.plist" \
     "$TARGET/private/etc/kcpassword" \
     "$TARGET/Library/Preferences/com.apple.loginwindow.plist" \
     "$TARGET/private/var/log/com.apple.xpc.launchd" \

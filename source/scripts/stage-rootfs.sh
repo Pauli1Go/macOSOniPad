@@ -837,14 +837,11 @@ if [ -f "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" ]; t
         sed -i '' 's|<string>-virtualonly</string>||g' \
             "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
     fi
-    if ! grep -q 'HideUntilCheckIn' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"; then
-        awk '
-            /<key>com.apple.iohideventsystem<\/key>/ { in_hid=1; print; next }
-            in_hid && /<dict>/ { print; print "\t\t\t<key>HideUntilCheckIn</key>"; print "\t\t\t<true/>"; in_hid=0; next }
-            { print }
-        ' "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist" > "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp"
-        mv "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist.tmp" "$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
-    fi
+    # Other services in this plist already use HideUntilCheckIn on 27.3, so check this key only.
+    WS_PLIST="$TARGET/System/Library/LaunchDaemons/com.apple.WindowServer.plist"
+    WS_KEY=":MachServices:com.apple.iohideventsystem:HideUntilCheckIn"
+    /usr/libexec/PlistBuddy -c "Set $WS_KEY true" "$WS_PLIST" 2>/dev/null || \
+        /usr/libexec/PlistBuddy -c "Add $WS_KEY bool true" "$WS_PLIST"
 fi
 
 # Allow kernelmanagerd to load on iPad DT (needed for DriverKit Wi-Fi com.apple.DriverKit-AppleBCMWLAN.dext)

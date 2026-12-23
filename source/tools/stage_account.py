@@ -154,7 +154,12 @@ def stage_account(
             "passwd": ["********"],
             "generateduid": [guid],
             "ShadowHashData": [shadow_hash],
-            "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+            # Without SEP there are no Secure Tokens, and trying to add one on a password change
+            # crashes opendirectoryd (NULL list of unlock records)
+            "authentication_authority": [
+                ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
+                ";DisabledTags;SecureToken",
+            ],
         }
         _write_plist(user_plist_path, user_record, 0o600, 0, 0, fmt=plistlib.FMT_BINARY)
 

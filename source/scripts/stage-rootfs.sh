@@ -735,7 +735,7 @@ if [ ! -f "$RETAG_CACHE/BlueTool.ipad" ] && [ -f "$IPAD_MNT/usr/sbin/BlueTool" ]
     BT_TMP="$(mktemp -d)"
     cp "$IPAD_MNT/usr/sbin/BlueTool" "$BT_TMP/BlueTool"
     codesign -d --entitlements ":-" "$BT_TMP/BlueTool" > "$BT_TMP/ent.plist" 2>/dev/null || true
-    "$PYTHON" "$REPO/tools/retag_macos_macho.py" "$BT_TMP/BlueTool" "$RETAG_CACHE/BlueTool.ipad"
+    "$PYTHON" "$REPO/tools/retag_macos_macho.py" -o "$RETAG_CACHE/BlueTool.ipad" "$BT_TMP/BlueTool"
     if [ -s "$BT_TMP/ent.plist" ]; then
         codesign -f -s - --timestamp=none --entitlements "$BT_TMP/ent.plist" "$RETAG_CACHE/BlueTool.ipad"
     else

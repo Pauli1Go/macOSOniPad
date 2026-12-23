@@ -5,7 +5,7 @@ Early developer preview of macOS Golden Gate 27 running natively (bare metal) on
 Work on drivers, compatibility, stability, and performance is ongoing. As of right now, iPad Pro 11-inch (A12Z) boots to macOS desktop with the following features working:
 - Built-in macOS features and apps broadly work with performance that feels similar to MacBook Air (M1)
 - Display and power: Metal acceleration with Liquid Glass, 120 Hz ProMotion, brightness, sleep, and wake
-- Input: multi-touch display, Apple Pencil (2nd generation), Magic Keyboard, and hardware buttons
+- Input: multi-touch display, Apple Pencil (2nd generation), Magic Keyboard, Logitech Combo Touch, and hardware buttons
 - Media: speakers, microphone, front and rear cameras, as well as hardware video encode and decode
 - Connectivity: Wi-Fi, Bluetooth, USB-C, and external displays
 

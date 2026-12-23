@@ -523,7 +523,24 @@ def _rewrite_adrp_and_vcalls(
         patched_indices[idx] = new_w
         words[idx] = new_w
 
-    for i, w in enumerate(words):
+    orig = tuple(words)  # before any vcall rewrite, so that an offset is never shifted twice
+    branches: dict[int, list[int]] = {}
+    for i, w in enumerate(orig):
+        if (w & 0xFC000000) == 0x14000000:  # b
+            rel, bits = w & 0x3FFFFFF, 26
+        elif (w & 0xFF000010) == 0x54000000 or (w & 0x7E000000) == 0x34000000:  # b.cond / cbz / cbnz
+            rel, bits = (w >> 5) & 0x7FFFF, 19
+        elif (w & 0x7E000000) == 0x36000000:  # tbz / tbnz
+            rel, bits = (w >> 5) & 0x3FFF, 14
+        else:
+            continue
+        branches.setdefault(i + (rel - (1 << bits) if rel >> (bits - 1) else rel), []).append(i)
+
+    # `path` lists the instructions that run before the call at index i, latest first. Returns the
+    # index of the instruction that holds the vtable offset, or None if this is no vcall.
+    def _rewrite_call(i: int, path: list[int]) -> int | None:
+        nonlocal shifted, same
+        w = orig[i]
         op = w & 0xFFFFFC00
         if op in (0xD73F0800, 0xD71F0800):  # blraa xn, xm / braa xn, xm
             xm = w & 0x1F
@@ -532,19 +549,19 @@ def _rewrite_adrp_and_vcalls(
             xm = (w >> 5) & 0x1F
             is_autia = True
         else:
-            continue
+            return None
         div = None
-        div_idx = i
-        for j in range(i - 1, max(-1, i - 6), -1):
-            wj = words[j]
+        div_pos = 0
+        for pos, j in enumerate(path[:5]):
+            wj = orig[j]
             if (wj & 0xFFE0001F) == (0xF2E00000 | xm):  # movk xm, #div, lsl #48
                 div = (wj >> 5) & 0xFFFF
-                div_idx = j
+                div_pos = pos
                 break
             if (wj & 0x7F80001F) == (0x52800000 | xm):  # movz xm, #imm (non-vcall fn ptr)
                 break
         if div is None:
-            continue
+            return None
 
         # Backward trace the address-discriminator register `cur` through `mov xD, xS`
         cur = xm
@@ -554,8 +571,8 @@ def _rewrite_adrp_and_vcalls(
         add_rm = None
         seen_zero_ldr = False
         base_reg = -1
-        for j in range(div_idx - 1, max(-1, i - 30), -1):
-            wj = words[j]
+        for j in path[div_pos + 1 : 29]:
+            wj = orig[j]
             rd = wj & 0x1F
             rn = (wj >> 5) & 0x1F
             rm = (wj >> 16) & 0x1F
@@ -613,7 +630,7 @@ def _rewrite_adrp_and_vcalls(
             mo = 0
             edit_kind = "zero"
         if mo is None or edit_kind is None:
-            continue
+            return None
 
         # Detect devirtualized `super::foo()` calls: base_reg is loaded directly from __ZTV
         # (via `adrp+ldr` GOT or `adrp+add` local __ZTV), which points 0x10 bytes BEFORE the
@@ -623,7 +640,7 @@ def _rewrite_adrp_and_vcalls(
         if base_reg >= 0 and edit_idx > 0:
             bcur = base_reg
             for k in range(edit_idx - 1, max(-1, edit_idx - 10), -1):
-                wk = words[k]
+                wk = orig[k]
                 krd = wk & 0x1F
                 krn = (wk >> 5) & 0x1F
                 if (wk & 0xFFE0FFE0) == 0xAA0003E0 and krd == bcur:
@@ -634,12 +651,12 @@ def _rewrite_adrp_and_vcalls(
                     break
                 elif (wk & 0xFFC00000) in (0xF9400000, 0x91000000) and krd == bcur:
                     # Check if krn was populated by `adrp` right above
-                    if any((words[m] & 0x9F00001F) == (0x90000000 | krn) for m in range(max(0, k - 4), k)):
+                    if any((orig[m] & 0x9F00001F) == (0x90000000 | krn) for m in range(max(0, k - 4), k)):
                         is_ztv_base = True
                         break
                     break
         if is_autia and not saw_autda and not is_ztv_base:
-            continue
+            return None
 
         if is_ztv_base and mo >= 0x10 and (mo - 0x10, div) in vcall_map:
             new_off = vcall_map[(mo - 0x10, div)] + 0x10
@@ -648,24 +665,24 @@ def _rewrite_adrp_and_vcalls(
             if new_off is None and mo >= 0x10 and (mo - 0x10, div) in vcall_map:
                 new_off = vcall_map[(mo - 0x10, div)] + 0x10
         if new_off is None:
-            continue
+            return edit_idx
         if new_off == mo:
             same += 1
-            continue
+            return edit_idx
         if new_off > mo or (new_off & 7) != 0:
             raise ValueError(f"Invalid vcall shift {mo:#x} -> {new_off:#x} (div={div:#x}) at {sect_orig_va+i*4:#x}")
 
         if edit_kind == "ldr_pre":
-            wj = words[edit_idx]
+            wj = orig[edit_idx]
             _patch_insn(edit_idx, (wj & ~(0x1FF << 12)) | ((new_off & 0x1FF) << 12))
         elif edit_kind == "add_imm":
             if new_off >= 0x1000:
                 raise ValueError(f"add_imm new_off {new_off:#x} >= 0x1000 at {sect_orig_va+i*4:#x}")
-            wj = words[edit_idx]
+            wj = orig[edit_idx]
             _patch_insn(edit_idx, (wj & ~(0x1FFF << 10)) | ((new_off & 0xFFF) << 10))
             # Also check for paired `ldr Xt, [base_reg, #mo]` right around edit_idx (split add+ldr pattern!)
-            for k in range(max(0, edit_idx - 3), min(i, edit_idx + 6)):
-                wk = words[k]
+            for k in range(max(0, edit_idx - 3), min(i if edit_idx < i else n_words, edit_idx + 6)):
+                wk = orig[k]
                 if (wk & 0xFFC00000) == 0xF9400000 and ((wk >> 5) & 0x1F) == base_reg:
                     if ((wk >> 10) & 0xFFF) * 8 == mo:
                         _patch_insn(k, (wk & ~(0xFFF << 10)) | (((new_off // 8) & 0xFFF) << 10))
@@ -673,12 +690,25 @@ def _rewrite_adrp_and_vcalls(
         elif edit_kind == "mov_imm":
             if new_off >= 0x10000:
                 raise ValueError(f"mov_imm new_off {new_off:#x} >= 0x10000 at {sect_orig_va+i*4:#x}")
-            wj = words[edit_idx]
+            wj = orig[edit_idx]
             _patch_insn(edit_idx, (wj & ~(0x3FFFF << 5)) | ((new_off & 0xFFFF) << 5))
         elif edit_kind == "ldr_uoff":
-            wj = words[edit_idx]
+            wj = orig[edit_idx]
             _patch_insn(edit_idx, (wj & ~(0xFFF << 10)) | (((new_off // 8) & 0xFFF) << 10))
         shifted += 1
+        return edit_idx
+
+    for i, w in enumerate(orig):
+        if (w & 0xFFFFFC00) not in (0xD73F0800, 0xD71F0800, 0xDAC11000):
+            continue
+        edit = _rewrite_call(i, list(range(i - 1, max(-1, i - 30), -1)))
+        # The compiler merges the ends of similar calls: another one may load its own vtable slot
+        # and then branch to the `movk; blraa` of this one.
+        first = edit if edit is not None else max(-1, i - 6)
+        for land in range(i, first, -1):
+            for src in branches.get(land, ()):
+                if not first < src < i:
+                    _rewrite_call(i, list(range(i - 1, land - 1, -1)) + list(range(src - 1, max(-1, src - 30), -1)))
 
     struct.pack_into(f"<{n_words}I", code, 0, *words)
     return adrp_cnt, shifted, same

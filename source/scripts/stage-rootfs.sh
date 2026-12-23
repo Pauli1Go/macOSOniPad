@@ -274,6 +274,8 @@ if [ -L "$TARGET/.VolumeIcon.icns" ]; then
     rm -f "$TARGET/.VolumeIcon.icns"
 fi
 chmod 1777 "$TARGET/private/tmp"
+# The kernel only accepts the DriverKit shared cache below /private/preboot/Cryptexes
+ln -sfn /System/Volumes/Preboot "$TARGET/private/preboot"
 
 # Stage Cryptex1,AppOS (Safari.app, Web App.app, WebKit/Safari agents)
 rsync -aH "$APP_MNT/" "$TARGET/System/Volumes/Preboot/Cryptexes/App/"

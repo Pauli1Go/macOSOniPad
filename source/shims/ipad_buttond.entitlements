@@ -8,5 +8,7 @@
 	<true/>
 	<key>com.apple.private.hid.client.admin</key>
 	<true/>
+	<key>com.apple.private.SkyLight.displaycontrol</key>
+	<true/>
 </dict>
 </plist>

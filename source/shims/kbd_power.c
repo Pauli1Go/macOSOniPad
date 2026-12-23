@@ -6,6 +6,9 @@
 // again after a reconnect or wake, so the feature is then set once more.
 // The keyboard must not be asked for reports (GetReport can stall it).
 //
+// While ipad_buttond says that the cover is closed, the keyboard is switched off, because the screen
+// presses its keys and macOS would take that for user activity.
+//
 // macOS takes that input report for a power key that is held down and offers to
 // shut down, so the usage is mapped to nothing first.
 //
@@ -23,6 +26,7 @@
 #include <IOKit/hidsystem/IOHIDUserDevice.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <notify.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +37,7 @@
 #define MAX_MAP_TRIES 240       // 0.5 s each; at boot the event service takes its time
 #define PAGE_BACKLIGHT 0xff70   // 1 level, 2 fade time for it, 3 enable, 4 fade time for it (ms)
 #define VENDOR_APPLE 0x05ac
+#define COVER_NOTIFICATION "com.macosonipad.cover-closed"     // from ipad_buttond
 #define MAX_REPORTS 4
 
 struct kbd {
@@ -53,7 +58,7 @@ static const struct { int64_t from, to; } key_map[] = {
     { 0xC00000079, 0xFF00000008 },  // backlight up, as sent by the keyboard of a MacBook
     { 0xC0000007A, 0xFF00000009 },  // backlight down
 };
-static int asleep;
+static int asleep, covered;
 static struct kbd *kbds;
 static io_connect_t pm_root;
 
@@ -262,21 +267,21 @@ static void set_power(CFRunLoopTimerRef timer, void *ctx) {
         say("keyboard power usage hidden from macOS", k->mapped);
         set_repeat();
     }
-    if (k->on < 0 && k->tries >= MAX_TRIES) {
+    if (k->on < 0 && !covered && k->tries >= MAX_TRIES) {
         // It only reports changes, so it stays silent if it was on before this program started
         k->on = 1;
         say("keyboard does not report, taken as on", 1);
         set_backlight(k);
     }
-    if (k->on == 1 || k->tries >= MAX_TRIES) {
+    if (k->on == !covered || k->tries >= MAX_TRIES) {
         CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + 1e9);
         return;
     }
     k->tries++;
-    IOHIDValueRef v = IOHIDValueCreateWithIntegerValue(NULL, k->feature, 0, 1);
+    IOHIDValueRef v = IOHIDValueCreateWithIntegerValue(NULL, k->feature, 0, !covered);
     IOReturn r = IOHIDDeviceSetValue(k->dev, k->feature, v);
     CFRelease(v);
-    say("keyboard power set, result", r);
+    say(covered ? "keyboard switched off, result" : "keyboard power set, result", r);
 }
 
 static void on_value(void *ctx, IOReturn res, void *sender, IOHIDValueRef v) {
@@ -291,7 +296,7 @@ static void on_value(void *ctx, IOReturn res, void *sender, IOHIDValueRef v) {
         say("keyboard reports power", on);
         set_backlight(k);
     }
-    if (!on) {
+    if (on == covered) {
         k->tries = 0;
         CFRunLoopTimerSetNextFireDate(k->timer, CFAbsoluteTimeGetCurrent() + 0.2);
     }
@@ -382,6 +387,16 @@ static void on_system_power(void *ctx, io_service_t service, natural_t msg, void
     if (asleep) IOAllowPowerChange(pm_root, (long)arg);
 }
 
+static void cover_changed(int token) {
+    uint64_t state = 0;
+    if (notify_get_state(token, &state) != NOTIFY_STATUS_OK || covered == (state != 0)) return;
+    covered = state != 0;
+    for (struct kbd *k = kbds; k; k = k->next) {
+        k->tries = 0;
+        if (k->mapped || k->map_tries >= MAX_MAP_TRIES) CFRunLoopTimerSetNextFireDate(k->timer, CFAbsoluteTimeGetCurrent());
+    }
+}
+
 int main(void) {
     IOHIDManagerRef mgr = IOHIDManagerCreate(NULL, kIOHIDOptionsTypeNone);
     if (!mgr) return 1;
@@ -397,6 +412,9 @@ int main(void) {
     pm_root = IORegisterForSystemPower(NULL, &port, on_system_power, &notifier);
     if (pm_root) CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
     set_repeat();
+    int token;
+    if (notify_register_dispatch(COVER_NOTIFICATION, &token, dispatch_get_main_queue(), ^(int t) { cover_changed(t); }) == NOTIFY_STATUS_OK)
+        cover_changed(token);
     say("waiting for keyboards", 0);
     CFRunLoopRun();
     return 0;

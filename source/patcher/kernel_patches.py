@@ -5568,6 +5568,181 @@ def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     )
 
 
+def patch_main_stack_size(fk: FilesetKernel) -> None:
+    """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
+
+    Mac programs rely on it. Firefox lets scripts recurse until 7 MB are used, for example, so a
+    page with a runaway recursion crashes its tab instead of getting an exception.
+    The address space around the stack is laid out as on macOS already.
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    # load_main(), load_unixthread() and setup_driver_main(): result->user_stack_alloc_size = MAXSSIZ
+    # All of them are needed: a stack below RLIMIT_STACK makes exec fail, for DriverKit drivers too.
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 4, 4):
+        w = fk.read_u32(va)
+        if w & 0xFFFFFFE0 == 0x52A00200 and fk.read_u32(va + 4) & 0xFFFFFC1F == 0xF9001400 | (w & 31):
+            hits.append(va)
+    if len(hits) != 3:
+        raise LookupError(f"Expected 3 uses of MAXSSIZ in the Mach-O loader, found {len(hits)}")
+    # vm_initial_limit_stack, followed by the unlimited vm_initial_limit_core
+    data = entry.segments["__DATA"]
+    small, unlimited = 0xFC000, 0x7FFFFFFFFFFFFFFF
+    limits = [
+        va
+        for va in range(data.vmaddr, data.vmaddr + data.filesize - 31, 8)
+        if fk.read_u64(va) == small
+        and [fk.read_u64(va + o) for o in (8, 16, 24)] == [small, unlimited, unlimited]
+    ]
+    if len(limits) != 1:
+        raise LookupError(f"Expected 1 vm_initial_limit_stack, found {len(limits)}")
+    for va in hits:
+        w = fk.read_u32(va)
+        fk.patch_u32(
+            f"xnu.main_stack_alloc_{va & 0xFFFF:x}",
+            va,
+            0x52A08000 | (w & 31),  # mov wN, #0x4000000
+            expected_insn=w,
+            note="Reserve 64 MB for the main stack like macOS",
+        )
+    for name, va, value in (("cur", limits[0], 0x7FC000), ("max", limits[0] + 8, 0x3FFC000)):
+        fk.patch_u32(
+            f"xnu.main_stack_limit_{name}",
+            va,
+            value,
+            expected_insn=small,
+            note="RLIMIT_STACK of macOS",
+        )
+
+
+def patch_persona_adoption(fk: FilesetKernel) -> None:
+    """Let system processes without a persona act for another one, as the macOS kernel does.
+
+    iCloud services such as cloudd adopt the persona of the account for their work. The kernel
+    allows that only if the process may, which bank_task_initialize() decides. launchd of iPadOS
+    starts every process with a persona, so only the system personas count there. On macOS
+    processes have none, and platform binaries may adopt one as well. Without this CloudKit
+    refuses every request with "Invalid persona for container".
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 28, 4):
+        w0 = fk.read_u32(va)
+        if w0 != 0xB40000E0:  # cbz x0 (persona), +28
+            continue
+        w = [fk.read_u32(va + 4 * i) for i in range(7)]
+        if (
+            w[1] & 0xFFFFFC1F == 0xB9400C08  # ldr w8, [xP, #0xc]      persona type
+            and w[2] == 0x121E7908  # and w8, w8, #~2
+            and w[3] == 0x7100111F  # cmp w8, #4                system or system proxy
+            and w[4] == 0x54000061  # b.ne +12
+            and w[5] == 0x52800028  # mov w8, #1
+            and w[6] & 0xFFFFFC1F == 0xB9001C08  # str w8, [xB, #0x1c]     may adopt any persona
+        ):
+            hits.append((va, w))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 persona check in bank_task_initialize, found {len(hits)}")
+    va, w = hits[0]
+    bank = (w[6] >> 5) & 31
+    # Shortly before, bit 0 of the byte at +0x8c is set for platform binaries, through a register
+    # that points to +0x68: str w8, [xL, #0x68]! ... strb w10, [xL, #0x24]
+    before = [fk.read_u32(va - 4 * i) for i in range(1, 80)]
+    flag = [(x >> 5) & 31 for x in before if x & 0xFFFFFC00 == 0x39009000]
+    lock = [(x >> 5) & 31 for x in before if x & 0xFFFFFC00 == 0xB8068C00]
+    if len(flag) != 1 or flag != lock:
+        raise LookupError("bank_task_initialize does not store the platform flag as expected")
+    new = [
+        0x39400000 | 0x8C << 10 | bank << 5 | 9,  # ldrb w9, [xB, #0x8c]
+        0xB4000080,  # cbz x0, +16
+        w[1],  # ldr w8, [xP, #0xc]
+        0x52000109,  # eor w9, w8, #1
+        0x0A480929,  # and w9, w9, w8, lsr #2     types 4 and 6
+        0x12000129,  # and w9, w9, #1
+        0xB9000000 | 7 << 10 | bank << 5 | 9,  # str w9, [xB, #0x1c]
+    ]
+    for i, insn in enumerate(new):
+        fk.patch_u32(
+            f"xnu.persona_adoption_{i}",
+            va + 4 * i,
+            insn,
+            expected_insn=w[i],
+            note="Platform binaries without a persona may adopt one, like on macOS",
+        )
+
+
+def patch_wakeup_calendar_underflow(fk: FilesetKernel) -> None:
+    """Keep the clock from jumping to the year 2415 when a sleep ends right after it began.
+
+    clock_wakeup_calendar() advances the calendar by the growth of the total sleep time, which it
+    measures as `cntvct - (cntvct + timebase)` with two reads of the counter. If the CPU never
+    powered down, the timebase is unchanged and the total can be a few ticks lower than last time.
+    The unsigned difference then wraps to almost 2^64 ticks.
+
+    Uses the first read for both terms, so the total is exact, and clamps the difference at zero.
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    # Register numbers and page offsets are the compiler's choice, so only the shape is fixed
+    shape = [
+        (0xFFFFFFFF, 0xD5033FDF),  # isb
+        (0xFFFFFFE0, 0xD53BE040),  # mrs xC, cntvct_el0
+        (0xFFE0FC00, 0xCB000000),  # sub xT, xC, xA          total sleep time
+        (0x9F000000, 0x90000000),  # adrp xP, total@page
+        (0xFFC00000, 0xF9400000),  # ldr xO, [xP, total]
+        (0xFFE0FC00, 0xCB000000),  # sub xD, xT, xO          growth since the last wake
+        (0x9F000000, 0x90000000),  # adrp xQ, last_sleep@page
+        (0xFFC00000, 0xF9000000),  # str xD, [xQ, last_sleep]
+        (0xFFC00000, 0xF9000000),  # str xT, [xP, total]
+    ]
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 4 * len(shape), 4):
+        if fk.read_u32(va) != shape[0][1]:
+            continue
+        w = [fk.read_u32(va + 4 * i) for i in range(len(shape))]
+        if any((x & m) != v for x, (m, v) in zip(w, shape)):
+            continue
+        cnt, total, page, old, delta = w[1] & 31, w[2] & 31, w[3] & 31, w[4] & 31, w[5] & 31
+        if (
+            (w[2] >> 5) & 31 == cnt
+            and (w[4] >> 5) & 31 == page
+            and (w[5] >> 5) & 31 == total
+            and (w[5] >> 16) & 31 == old
+            and w[7] & 31 == delta
+            and w[8] & 31 == total
+            and (w[8] >> 5) & 31 == page
+            and (w[8] >> 10) & 0xFFF == (w[4] >> 10) & 0xFFF
+            # the first read must be in the same register, right before `add xA, xC, xA`
+            and fk.read_u32(va - 4) & 0xFFE0FC00 == 0x8B000000
+            and (fk.read_u32(va - 4) >> 5) & 31 == cnt
+            and fk.read_u32(va - 4) & 31 == (w[2] >> 16) & 31
+        ):
+            hits.append((va, w))
+    if len(hits) != 1:
+        raise LookupError(f"Expected 1 clock_wakeup_calendar sleep time computation, found {len(hits)}")
+    va, w = hits[0]
+    if (va & ~0xFFF) != ((va + 12) & ~0xFFF):
+        raise LookupError(f"clock_wakeup_calendar computation at {va:#x} crosses a page")
+    delta = w[5] & 31
+    new = [
+        w[2],
+        w[3],  # adrp, still in the same page
+        w[4],
+        w[5] | 0x20000000,  # subs
+        0x9A803000 | delta << 16 | 31 << 5 | delta,  # csel xD, xzr, xD, lo
+        0xD503201F,  # nop
+    ]
+    for i, insn in enumerate(new):
+        fk.patch_u32(
+            f"xnu.wakeup_calendar_underflow_{i}",
+            va + 4 * i,
+            insn,
+            expected_insn=w[i],
+            note="Clamp the sleep time in clock_wakeup_calendar() at zero",
+        )
+
+
 def patch_audio_hide_aux_devices(fk: FilesetKernel) -> None:
     """Mark internal auxiliary AppleEmbeddedAudio personalities private for CoreAudio HAL.
 
@@ -6963,6 +7138,12 @@ def apply_all_kernel_patches(
     patch_camera_isp_load_fw(fk)
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
+    for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size, patch_persona_adoption):
+        # None of them is needed to boot, so a kernel with different code is left as it is
+        try:
+            patch(fk)
+        except LookupError as e:
+            print(f"  WARNING: {patch.__name__} skipped: {e}")
     patch_audio_hide_aux_devices(fk)
     if os.environ.get("MACOSONIPAD_MACAUDIO", "1") != "1":
         patch_audio_speaker_name(fk)

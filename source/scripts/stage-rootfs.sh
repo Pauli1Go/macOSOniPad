@@ -1381,6 +1381,19 @@ if [ -f "${APTICKET:-}" ]; then
     ISCPREBOOT_BOOT="$TARGET/System/Volumes/iSCPreboot/61706673-7575-6964-0000-766F6C756D07/boot/$BMH/usr/standalone"
     mkdir -p "$ISCPREBOOT_BOOT" "$TARGET/usr/standalone/firmware/FUD"
     ln -sfn /usr/standalone/firmware "$ISCPREBOOT_BOOT/firmware"
+    # Touch controller firmware, without it the touchscreen stays dead
+    MT_NAME="$(unzip -Z1 "$IPAD_IPSW" | grep -i "^Firmware/${BOARD}_Multitouch\.im4p$" || true)"
+    if [ -n "$MT_NAME" ]; then
+        MT_TMP="$(mktemp -d)"
+        unzip -oqj "$IPAD_IPSW" "$MT_NAME" -d "$MT_TMP"
+        "$IPSW" img4 create --im4p "$MT_TMP/$(basename "$MT_NAME")" --im4m "$APTICKET" \
+            --output "$TARGET/usr/standalone/firmware/FUD/Multitouch.img4" >/dev/null
+        rm -rf "$MT_TMP"
+    else
+        echo "  WARNING: no Multitouch firmware for $BOARD in $(basename "$IPAD_IPSW"), touch will not work"
+    fi
+else
+    echo "  WARNING: no APTicket yet, staging without touch firmware. Fetch the ticket and stage again."
 fi
 
 # Copy host SSH public key (if present) for passwordless root SSH on Day 1

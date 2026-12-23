@@ -5568,6 +5568,54 @@ def patch_m68_buttons_consumer(fk: FilesetKernel) -> None:
     )
 
 
+def patch_main_stack_size(fk: FilesetKernel) -> None:
+    """Give main threads the stack of a Mac: 8 MB, up to 64 MB (iPadOS: 1 MB).
+
+    Mac programs rely on it. Firefox lets scripts recurse until 7 MB are used, for example, so a
+    page with a runaway recursion crashes its tab instead of getting an exception.
+    The address space around the stack is laid out as on macOS already.
+    """
+    entry = fk.entries["com.apple.kernel"]
+    seg = entry.segments["__TEXT_EXEC"]
+    # load_main(), load_unixthread() and setup_driver_main(): result->user_stack_alloc_size = MAXSSIZ
+    # All of them are needed: a stack below RLIMIT_STACK makes exec fail, for DriverKit drivers too.
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 4, 4):
+        w = fk.read_u32(va)
+        if w & 0xFFFFFFE0 == 0x52A00200 and fk.read_u32(va + 4) & 0xFFFFFC1F == 0xF9001400 | (w & 31):
+            hits.append(va)
+    if len(hits) != 3:
+        raise LookupError(f"Expected 3 uses of MAXSSIZ in the Mach-O loader, found {len(hits)}")
+    # vm_initial_limit_stack, followed by the unlimited vm_initial_limit_core
+    data = entry.segments["__DATA"]
+    small, unlimited = 0xFC000, 0x7FFFFFFFFFFFFFFF
+    limits = [
+        va
+        for va in range(data.vmaddr, data.vmaddr + data.filesize - 31, 8)
+        if fk.read_u64(va) == small
+        and [fk.read_u64(va + o) for o in (8, 16, 24)] == [small, unlimited, unlimited]
+    ]
+    if len(limits) != 1:
+        raise LookupError(f"Expected 1 vm_initial_limit_stack, found {len(limits)}")
+    for va in hits:
+        w = fk.read_u32(va)
+        fk.patch_u32(
+            f"xnu.main_stack_alloc_{va & 0xFFFF:x}",
+            va,
+            0x52A08000 | (w & 31),  # mov wN, #0x4000000
+            expected_insn=w,
+            note="Reserve 64 MB for the main stack like macOS",
+        )
+    for name, va, value in (("cur", limits[0], 0x7FC000), ("max", limits[0] + 8, 0x3FFC000)):
+        fk.patch_u32(
+            f"xnu.main_stack_limit_{name}",
+            va,
+            value,
+            expected_insn=small,
+            note="RLIMIT_STACK of macOS",
+        )
+
+
 def patch_wakeup_calendar_underflow(fk: FilesetKernel) -> None:
     """Keep the clock from jumping to the year 2415 when a sleep ends right after it began.
 
@@ -7034,7 +7082,7 @@ def apply_all_kernel_patches(
     patch_camera_isp_load_fw(fk)
     patch_agx_opengl_bundle(fk)
     patch_m68_buttons_consumer(fk)
-    for patch in (patch_wakeup_calendar_underflow,):
+    for patch in (patch_wakeup_calendar_underflow, patch_main_stack_size):
         # Neither is needed to boot, so a kernel with different code is left as it is
         try:
             patch(fk)

@@ -15,7 +15,7 @@ TOOLSDIR := ../out/tools
 
 all: $(OUTDIR)/libagxa12_macos_glue.dylib $(OUTDIR)/libAppleCVHWA_ipad.dylib $(OUTDIR)/libbt_btsync.dylib $(OUTDIR)/libbtleserver_stub.dylib $(OUTDIR)/AccessoryiAP2Shim $(OUTDIR)/apfs_boot_util $(OUTDIR)/absentd $(OUTDIR)/set_default_audio $(OUTDIR)/mt_probe $(OUTDIR)/smc_dump $(OUTDIR)/ipad_ramdiskd $(OUTDIR)/ipad_buttond $(OUTDIR)/cameracaptured_h10 $(OUTDIR)/awc_enable $(OUTDIR)/pencil_pair $(OUTDIR)/pencil_hid_bridge $(OUTDIR)/kbd_power $(OUTDIR)/trackpad_bridge $(TOOLSDIR)/da_block_mount
 
-all: $(OUTDIR)/hdiutil_shim
+all: $(OUTDIR)/hdiutil_shim $(OUTDIR)/no_biometrics
 
 $(OUTDIR) $(TOOLSDIR):
 	mkdir -p $@
@@ -86,6 +86,10 @@ $(OUTDIR)/AccessoryiAP2Shim: AccessoryiAP2Shim_stub.m | $(OUTDIR)
 
 $(OUTDIR)/awc_enable: awc_enable.c | $(OUTDIR)
 	$(CC) $(CFLAGS) -framework IOKit -framework CoreFoundation -o $@ $<
+	codesign -f -s - --timestamp=none $@
+
+$(OUTDIR)/no_biometrics: no_biometrics.c | $(OUTDIR)
+	$(CC) $(CFLAGS) -o $@ $<
 	codesign -f -s - --timestamp=none $@
 
 $(OUTDIR)/hdiutil_shim: hdiutil_shim.m | $(OUTDIR)

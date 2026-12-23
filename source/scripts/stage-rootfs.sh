@@ -1138,6 +1138,31 @@ fi
 # /bin/dash is Apple-signed and makes zero getpwuid/opendirectoryd calls before interactive prompt)
 BTM_LD_DIR="$TARGET/private/var/db/ManagedConfigurationFiles/BackgroundTaskServices/LaunchDaemons"
 mkdir -p "$BTM_LD_DIR"
+
+# Stands in for biometrickitd, which is disabled above, so that coreauthd stops looking for it (shims/no_biometrics.c)
+[ -x "$REPO/out/shims/no_biometrics" ] || make -C "$REPO/shims" all
+install -m 755 "$REPO/out/shims/no_biometrics" "$TARGET/usr/local/libexec/no-biometrics"
+cat > "$BTM_LD_DIR/com.macosonipad.no-biometrics.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.macosonipad.no-biometrics</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/no-biometrics</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.biometrickitd</key>
+        <true/>
+    </dict>
+</dict>
+</plist>
+PLIST
+maybe_chown root:wheel "$TARGET/usr/local/libexec/no-biometrics" "$BTM_LD_DIR/com.macosonipad.no-biometrics.plist"
+chmod 644 "$BTM_LD_DIR/com.macosonipad.no-biometrics.plist"
 cat > "$BTM_LD_DIR/com.macosonipad.uartsh.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

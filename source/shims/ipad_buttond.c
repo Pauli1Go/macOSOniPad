@@ -16,6 +16,7 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
@@ -138,10 +139,19 @@ static void trigger_screenshot(void) {
     struct tm tm_now;
     localtime_r(&t, &tm_now);
 
-    char path[512];
+    struct passwd *pw = getpwuid(uid);
+    if (!pw || !pw->pw_name || !pw->pw_dir) {
+        fprintf(stderr, "ipad_buttond: no account for uid %u, screenshot skipped\n", (unsigned)uid);
+        fflush(stderr);
+        return;
+    }
+    char user[256];
+    snprintf(user, sizeof(user), "%s", pw->pw_name);
+
+    char path[1024];
     snprintf(path, sizeof(path),
-             "/Users/admin/Desktop/Screenshot %04d-%02d-%02d at %02d.%02d.%02d.png",
-             tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+             "%s/Desktop/Screenshot %04d-%02d-%02d at %02d.%02d.%02d.png",
+             pw->pw_dir, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
              tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
 
     char uid_str[32];
@@ -153,7 +163,7 @@ static void trigger_screenshot(void) {
         uid_str,
         "/usr/bin/sudo",
         "-u",
-        "admin",
+        user,
         "/usr/sbin/screencapture",
         path,
         NULL,

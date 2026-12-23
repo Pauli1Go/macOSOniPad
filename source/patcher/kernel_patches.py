@@ -3372,6 +3372,57 @@ def patch_debug_exception_triage(fk: FilesetKernel) -> None:
     raise LookupError(f"Could not find DEBUG4K b.ne guard before {panic_va:#x}")
 
 
+def patch_iosurface_global_lookup(fk: FilesetKernel) -> None:
+    """Let other processes look up surfaces that were created with kIOSurfaceIsGlobal, as on macOS.
+
+    `IOSurfaceRoot::find_surface` of iPadOS refuses them ("Security: Process %s (%d) failed global
+    (insecure) IOSurface lookup"), macOS returns them. Firefox hands every video frame to its GPU
+    process this way, so videos had sound but no picture ("Failed to look up MacIOSurface").
+    Surfaces without the property and private ones stay refused, which is what macOS does too.
+
+        tbnz w0, #0, found          ; knows_surface()
+        ldr  w8, [surface, #flags]
+        tbnz w8, #19, refuse        ; kIOSurfaceIsPrivate
+        ldr  w9, [root, #options]
+        tbnz w8, #1, global         ; kIOSurfaceIsGlobal
+        ...
+    global:
+        tbnz w9, #2, ...            -> b found
+    """
+    bid = "com.apple.iokit.IOSurface"
+    seg = fk.entries[bid].segments["__TEXT_EXEC"]
+
+    def tb_target(va: int, insn: int) -> int:
+        imm = (insn >> 5) & 0x3FFF
+        return va + 4 * (imm - 0x4000 if imm & 0x2000 else imm)
+
+    hits = []
+    for va in range(seg.vmaddr, seg.vmaddr + seg.filesize - 0x18, 4):
+        if (fk.read_u32(va + 16) & 0xFFF8001F) != 0x37080008:  # tbnz w8, #1
+            continue
+        i = [fk.read_u32(va + 4 * k) for k in range(5)]
+        if (
+            (i[0] & 0xFFF8001F) == 0x37000000  # tbnz w0, #0
+            and (i[1] & 0xFFC0001F) == 0xB9400008  # ldr w8, [xN, #imm]
+            and (i[2] & 0xFFF8001F) == 0x37980008  # tbnz w8, #19
+            and (i[3] & 0xFFC0001F) == 0xB9400009  # ldr w9, [xN, #imm]
+        ):
+            hits.append((tb_target(va, i[0]), tb_target(va + 16, i[4])))
+    if len(hits) != 1:
+        raise LookupError(f"IOSurfaceRoot::find_surface: expected 1 match, got {len(hits)}")
+    found, site = hits[0]
+    orig = fk.read_u32(site)
+    if (orig & 0xFFF8001F) != 0x37100009:  # tbnz w9, #2
+        raise AssertionError(f"IOSurfaceRoot::find_surface: unexpected {orig:#010x} at {site:#x}")
+    fk.patch_u32(
+        "iokit.iosurface_global_lookup",
+        site,
+        0x14000000 | (((found - site) >> 2) & 0x03FFFFFF),
+        expected_insn=orig,
+        note="IOSurfaceRoot::find_surface: return surfaces with kIOSurfaceIsGlobal like macOS",
+    )
+
+
 def patch_iokit_iosurface_root_name(fk: FilesetKernel) -> None:
     """Expose IOSurfaceRoot under its macOS IORegistry node name ("IOSurfaceRoot").
 
@@ -7170,6 +7221,7 @@ def apply_all_kernel_patches(
         # The RestoreRamDisk runs iPadOS userland, whose IOSurface.framework looks up the
         # original "IOCoreSurfaceRoot" name and retries with sleep(1) for ~4 minutes.
         patch_iokit_iosurface_root_name(fk)
+    patch_iosurface_global_lookup(fk)
     patch_iokit_disable_dext_crash_panic(fk)
     patch_multitouch_hid_plugin(fk)
     if os.environ.get("MACOSONIPAD_ENABLE_STYLUS", "1") == "1":

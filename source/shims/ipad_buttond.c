@@ -14,6 +14,7 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOReturn.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <signal.h>
 #include <spawn.h>
@@ -63,6 +64,7 @@ extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
 #define SHORT_PRESS_MAX_NS  (1000ULL * 1000000ULL)
 #define SLEEP_COOLDOWN_NS   (2500ULL * 1000000ULL)
 #define WAKE_GRACE_NS       (3000ULL * 1000000ULL)
+#define SLEEP_HOLD_NS       (5500LL * 1000000LL)
 
 static mach_timebase_info_data_t g_tb;
 static io_connect_t g_pm_root = 0;
@@ -75,6 +77,11 @@ static uint64_t g_volup_ts = 0;
 static uint64_t g_power_ts = 0;
 static uint64_t g_last_shot_ts = 0;
 static uint64_t g_last_sleep_ts = 0;
+
+static void wake_display(void) {
+    IOPMAssertionID aid = 0;
+    IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &aid);
+}
 
 static uint64_t now_ns(void) {
     return mach_absolute_time() * g_tb.numer / g_tb.denom;
@@ -91,7 +98,12 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         g_in_sleep = true;
         g_power_down = false;
         g_power_chord_used = true;
-        IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        /* powerd blocks dark wake -> sleep for 5 s after this message. The iPadOS kernel answers
+         * that with a full wake instead of waiting, so keep it here until the block is gone.
+         * The display is already off. The kernel waits up to 7 s. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SLEEP_HOLD_NS), dispatch_get_main_queue(), ^{
+            IOAllowPowerChange(g_pm_root, (long)msg_arg);
+        });
         break;
     case kIOMessageSystemWillPowerOn:
         g_in_sleep = false;
@@ -104,8 +116,7 @@ static void on_power_msg(void *refcon, io_service_t service, natural_t msg_type,
         g_last_wake_ts = now_ns();
         g_power_down = false;
         g_power_chord_used = true;
-        IOPMAssertionID aid = 0;
-        IOPMAssertionDeclareUserActivity(CFSTR("iPadWake"), kIOPMUserActiveLocal, &aid);
+        wake_display();
         break;
     }
     default:
@@ -180,6 +191,7 @@ static void on_hid_event(void *target, void *refcon, IOHIDServiceClientRef servi
         if (g_volup_down) g_volup_ts = ts;
     } else if (usage == USAGE_POWER) {
         bool now_down = (down != 0);
+        if (now_down && g_in_sleep) wake_display();
         if (now_down && !g_power_down) {
             g_power_ts = ts;
             g_power_chord_used = false;
